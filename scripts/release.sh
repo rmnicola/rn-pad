@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build the release binary and publish a GitHub release (tag + asset + sha256).
+# RULE: releases happen only when Rodrigo explicitly decides — never mint a
+# tag/release automatically from a commit or fix. Commits go to main untagged.
 # Future setup installs only need the asset: download, verify, put it on PATH.
 set -euo pipefail
 cd "$(dirname "$0")/.."
