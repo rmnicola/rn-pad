@@ -753,6 +753,9 @@ struct Runtime {
     game_active: bool,
     toggle_game_was: bool,
     exec_chord_was: Vec<bool>,
+    rt_suppress_until: Option<Instant>,
+    rt_key_down: bool,
+    rt_axis_down: bool,
     mouse_accum: (f64, f64),
     last_tick: Instant,
     dinput: bool,
@@ -791,6 +794,9 @@ impl Runtime {
             game_active: false,
             toggle_game_was: false,
             exec_chord_was: vec![false; exec_count],
+            rt_suppress_until: None,
+            rt_key_down: false,
+            rt_axis_down: false,
             mouse_accum: (0.0, 0.0),
             last_tick: Instant::now(),
             dinput: config.controller.is_dinput(),
@@ -1131,6 +1137,34 @@ impl Runtime {
         }
     }
 
+    fn arm_rt_suppression(&mut self) {
+        // After an OSK/picker confirm via the analog trigger, the digital
+        // BTN_TR2 event can arrive late and would otherwise act as a fresh
+        // RT press in desktop mode (stray click). Ignore RT until released.
+        self.rt_suppress_until = Some(Instant::now() + Duration::from_millis(1500));
+        self.rt_axis_down = true;
+        self.rt_key_down = false;
+    }
+
+    fn rt_suppressed(&mut self) -> bool {
+        match self.rt_suppress_until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                self.rt_suppress_until = None;
+                self.rt_key_down = false;
+                self.rt_axis_down = false;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn clear_rt_suppression(&mut self) {
+        self.rt_suppress_until = None;
+        self.rt_key_down = false;
+        self.rt_axis_down = false;
+    }
+
     fn picker_layer_present(&self) -> bool {
         // Image pickers draw on the omarchy-image-selector layer (standalone
         // selector and shell menu routes alike). Accept omarchy-menu too.
@@ -1284,6 +1318,13 @@ impl Runtime {
                     }
                     return;
                 }
+                if raw.code == 313 && self.rt_suppressed() {
+                    self.rt_key_down = pressed;
+                    if !pressed && !self.rt_axis_down {
+                        self.clear_rt_suppression();
+                    }
+                    return;
+                }
                 if pressed && matches!(raw.code, 304 | 305 | 313 | 315) && self.picker_is_open() {
                     // Picker open: A/Start/RT confirm (Enter), B cancels (Esc).
                     // Mouse clicks do not select rows in the image picker.
@@ -1292,6 +1333,7 @@ impl Runtime {
                         self.clear_picker();
                     } else {
                         self.picker_confirm_enter();
+                        self.arm_rt_suppression();
                     }
                     return;
                 }
@@ -1350,6 +1392,7 @@ impl Runtime {
                             if held && !was_held {
                                 let _ = self.emit_key(KeyCode::KEY_ENTER, false);
                                 self.exit_keyboard_mode();
+                                self.arm_rt_suppression();
                             }
                         }
                         _ => {}
@@ -1407,8 +1450,17 @@ impl Runtime {
                         let was_held = previous
                             .map(|p| p >= self.trigger_threshold)
                             .unwrap_or(false);
-                        if held && !was_held && self.picker_is_open() {
+                        if self.rt_suppressed() {
+                            self.rt_axis_down = held;
+                            if !held {
+                                self.set_input_state(BTN_RT, false);
+                                if !self.rt_key_down {
+                                    self.clear_rt_suppression();
+                                }
+                            }
+                        } else if held && !was_held && self.picker_is_open() {
                             self.picker_confirm_enter();
+                            self.arm_rt_suppression();
                         } else {
                             self.set_input_state(BTN_RT, held);
                         }

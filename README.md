@@ -131,11 +131,9 @@ Mapeamento desktop atual:
   (`scripts/rn-pad-steam-audio`), que muta os streams do `steamwebhelper`
   enquanto a janela do Steam não está na workspace ativa e desmuta ao voltar.
   `Start` = app launcher do Omarchy (`Super+Alt+Space`).
-- d-pad esquerda/direita = abre o picker de temas do Omarchy
-  via IPC do shell (`omarchy-shell shell summon omarchy.image-picker`
-  com `source:"themes"` — o script standalone abre um seletor genérico cujo
-  Enter não aplica nada); segurando `M1`, abre o picker de wallpapers
-  (mesmo caminho, `source:"backgrounds"`). Com um picker aberto (detectado via
+- d-pad esquerda/direita = setas do teclado; `M1` + d-pad abre o picker de
+  temas e `M3` + d-pad abre o de wallpapers (chords `exec` para o summon do
+  shell com `source:"themes"`/`"backgrounds"`). Com um picker aberto (detectado via
   `hyprctl layers`, namespace `omarchy-image-selector`), o d-pad vira
   setas do teclado, `A`/`Start`/`RT` = Enter (aplica, com retry enquanto a
   layer do picker estiver aberta) e `B` = Esc (fecha)
@@ -152,8 +150,9 @@ Chords (pensados para uma mão, lado direito):
 - Chords `exec` (genéricos, `chords.exec` no config; ignorados no modo
   jogo): `tv_switch` = `M3 + R3` = `[705, 318]` -> `rn-pad-tv toggle`;
   `tv_off` = `M2 + L3` = `[704, 317]` -> `rn-pad-tv off`;
-  `wallpaper_picker_left/right` = `M1` + d-pad = `[319, 772]`/`[319, 773]`
-  -> summon do picker de wallpapers.
+  `theme_picker_left/right` = `M1` + d-pad = `[319, 772]`/`[319, 773]`
+  -> summon do picker de temas; `wallpaper_picker_left/right` =
+  `M3` + d-pad = `[705, 772]`/`[705, 773]` -> summon de wallpapers.
 - Com o teclado virtual aberto (estilo Steam): `A` seleciona; `Y` = espaço;
   `X` = backspace; `RT` = Enter (e fecha); `LB` segurado = camada de símbolos;
   `RB` = caps lock; `LT` segurado ou tecla `Shift` = maiúsculas/símbolos;
