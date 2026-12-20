@@ -113,7 +113,7 @@ Códigos evdev observados no controle em modo DInput (`04b4:2412`):
 
 Mapeamento desktop atual:
 
-- `A` = Space; `B` = Ctrl+T (nova aba); `X` = Ctrl+W (fechar aba); `Y` = F;
+- `A` = Enter; `B` = Ctrl+T (nova aba); `X` = Ctrl+W (fechar aba); `Y` = F;
   `C` = Super+F (fullscreen); `Z` = Super+Q (fechar janela); `LB`/`RB` = aba anterior/próxima.
 - `LT` = clique direito; `RT` = clique esquerdo; `R3` = clique do meio do
   mouse; `L3` = abre/fecha o teclado virtual (apertar L3 de novo fecha);
@@ -131,13 +131,12 @@ Mapeamento desktop atual:
   (`scripts/rn-pad-steam-audio`), que muta os streams do `steamwebhelper`
   enquanto a janela do Steam não está na workspace ativa e desmuta ao voltar.
   `Start` = app launcher do Omarchy (`Super+Alt+Space`).
-- d-pad esquerda/direita = setas do teclado; `M1` + d-pad abre o picker de
-  temas e `M3` + d-pad abre o de wallpapers (chords `exec` para o summon do
-  shell com `source:"themes"`/`"backgrounds"`). Com um picker aberto (detectado via
-  `hyprctl layers`, namespace `omarchy-image-selector`), o d-pad vira
-  setas do teclado, `A`/`Start`/`RT` = Enter (aplica, com retry enquanto a
-  layer do picker estiver aberta) e `B` = Esc (fecha)
-  — cliques do mouse não selecionam no picker.
+- d-pad esquerda/direita = setas do teclado (um keydown ao apertar, keyup ao
+  soltar, sem repeat — o repeat continua no analógico esquerdo); `M1` + d-pad
+  abre o picker de temas e `M3` + d-pad abre o de wallpapers (chords `exec`
+  para o summon do shell). Sem regra especial de picker no daemon: as setas
+  do d-pad navegam o picker nativamente e `A` é Enter sempre (no desktop;
+  no OSK, `A` continua selecionando a tecla).
   As setas esquerda/direita continuam no analógico esquerdo;
   d-pad cima/baixo = workspace anterior/próximo,
   sequencial com volta cíclica nos 5 primeiros slots de cada bloco do monitor

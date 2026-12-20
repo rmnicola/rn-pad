@@ -9,7 +9,7 @@
       "a": {
         "type": "key",
         "keys": [
-          "space"
+          "enter"
         ]
       },
       "b": {
@@ -84,15 +84,13 @@
         "type": "key",
         "keys": [
           "left"
-        ],
-        "repeat_ms": 35
+        ]
       },
       "dpad_right": {
         "type": "key",
         "keys": [
           "right"
-        ],
-        "repeat_ms": 35
+        ]
       },
       "c": {
         "type": "key",
