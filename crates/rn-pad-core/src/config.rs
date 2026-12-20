@@ -1,0 +1,274 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_CONFIG_JSON: &str = include_str!("../../../config.example.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub controller: ControllerConfig,
+    #[serde(default)]
+    pub desktop: DesktopConfig,
+    #[serde(default)]
+    pub chords: ChordsConfig,
+    #[serde(default)]
+    pub tv: Option<TvConfig>,
+    #[serde(default)]
+    pub display: DisplayConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DisplayConfig {
+    #[serde(default)]
+    pub monitor_output: Option<String>,
+    #[serde(default)]
+    pub tv_output: Option<String>,
+    #[serde(default)]
+    pub tv_scale: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControllerConfig {
+    #[serde(default = "default_controller_name")]
+    pub name_contains: String,
+    /// `xinput` (Xbox 360 pad) or `dinput` (Flydigi VADER4).
+    #[serde(default = "default_controller_profile")]
+    pub profile: String,
+}
+
+impl ControllerConfig {
+    pub fn is_dinput(&self) -> bool {
+        self.profile.eq_ignore_ascii_case("dinput")
+    }
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            name_contains: default_controller_name(),
+            profile: default_controller_profile(),
+        }
+    }
+}
+
+fn default_controller_name() -> String {
+    "X-Box 360 pad".to_string()
+}
+
+fn default_controller_profile() -> String {
+    "xinput".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopConfig {
+    #[serde(default = "default_trigger_threshold")]
+    pub trigger_threshold: i32,
+    #[serde(default = "default_workspace_count")]
+    pub workspace_count: usize,
+    #[serde(default)]
+    pub buttons: BTreeMap<String, Action>,
+    #[serde(default)]
+    pub left_stick: StickConfig,
+    #[serde(default)]
+    pub right_stick: StickConfig,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            trigger_threshold: default_trigger_threshold(),
+            workspace_count: default_workspace_count(),
+            buttons: BTreeMap::new(),
+            left_stick: StickConfig::None,
+            right_stick: StickConfig::None,
+        }
+    }
+}
+
+fn default_trigger_threshold() -> i32 {
+    64
+}
+
+fn default_workspace_count() -> usize {
+    5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum StickConfig {
+    None,
+    Mouse {
+        #[serde(default = "default_mouse_deadzone")]
+        deadzone: f32,
+        #[serde(default = "default_mouse_sensitivity")]
+        sensitivity: f32,
+        #[serde(default = "default_mouse_exponent")]
+        exponent: f32,
+    },
+    Directions {
+        #[serde(default = "default_direction_deadzone")]
+        deadzone: f32,
+        #[serde(default)]
+        up: Option<Action>,
+        #[serde(default)]
+        down: Option<Action>,
+        #[serde(default)]
+        left: Option<Action>,
+        #[serde(default)]
+        right: Option<Action>,
+    },
+}
+
+impl Default for StickConfig {
+    fn default() -> Self {
+        StickConfig::None
+    }
+}
+
+fn default_mouse_deadzone() -> f32 {
+    0.06
+}
+fn default_mouse_sensitivity() -> f32 {
+    1300.0
+}
+fn default_mouse_exponent() -> f32 {
+    1.5
+}
+fn default_direction_deadzone() -> f32 {
+    0.45
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
+    Key {
+        keys: Vec<String>,
+        #[serde(default)]
+        repeat_ms: Option<u64>,
+    },
+    MouseButton {
+        button: MouseButton,
+    },
+    Scroll {
+        direction: ScrollDirection,
+        #[serde(default)]
+        repeat_ms: Option<u64>,
+    },
+    WorkspacePrev,
+    WorkspaceNext,
+    Keyboard,
+    ThemePicker,
+    Exec {
+        command: Vec<String>,
+    },
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollDirection {
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ButtonSpec {
+    Name(String),
+    Code(u16),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChordsConfig {
+    #[serde(default)]
+    pub toggle_game: Vec<ButtonSpec>,
+    #[serde(default)]
+    pub toggle_tv: Vec<ButtonSpec>,
+    #[serde(default)]
+    pub tv_off: Vec<ButtonSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TvConfig {
+    pub ip: String,
+    pub mac: String,
+    #[serde(default = "default_broadcast")]
+    pub broadcast: String,
+    #[serde(default = "default_tv_port")]
+    pub port: u16,
+}
+
+fn default_broadcast() -> String {
+    "255.255.255.255".to_string()
+}
+fn default_tv_port() -> u16 {
+    3000
+}
+
+impl Config {
+    pub fn default_json() -> &'static str {
+        DEFAULT_CONFIG_JSON
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        let config: Config = serde_json::from_str(&text)
+            .with_context(|| format!("parsing JSON config {}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn from_str(text: &str) -> Result<Self> {
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+pub fn config_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        PathBuf::from(dir)
+    } else {
+        home_dir().join(".config")
+    }
+}
+
+pub fn state_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(dir)
+    } else {
+        home_dir().join(".local/state")
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+pub fn default_config_path() -> PathBuf {
+    config_home().join("rn-pad").join("config.json")
+}
+
+pub fn default_tv_client_key_path() -> PathBuf {
+    state_home().join("rn-pad").join("lg-tv-client-key")
+}
+
+pub fn default_osk_config_path() -> PathBuf {
+    config_home().join("rn-pad").join("osk").join("shell.qml")
+}
+
+pub fn default_osk_state_path() -> PathBuf {
+    state_home().join("rn-pad").join("osk-state.json")
+}

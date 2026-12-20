@@ -1,0 +1,175 @@
+{
+  "controller": {
+    "name_contains": "VADER4",
+    "profile": "dinput"
+  },
+  "desktop": {
+    "trigger_threshold": 64,
+    "buttons": {
+      "a": {
+        "type": "key",
+        "keys": [
+          "space"
+        ]
+      },
+      "b": {
+        "type": "key",
+        "keys": [
+          "leftctrl",
+          "t"
+        ]
+      },
+      "x": {
+        "type": "key",
+        "keys": [
+          "leftctrl",
+          "w"
+        ]
+      },
+      "y": {
+        "type": "key",
+        "keys": [
+          "f"
+        ]
+      },
+      "lb": {
+        "type": "key",
+        "keys": [
+          "leftctrl",
+          "leftshift",
+          "tab"
+        ]
+      },
+      "rb": {
+        "type": "key",
+        "keys": [
+          "leftctrl",
+          "tab"
+        ]
+      },
+      "back": {
+        "type": "key",
+        "keys": [
+          "leftmeta",
+          "tab"
+        ]
+      },
+      "start": {
+        "type": "key",
+        "keys": [
+          "leftmeta",
+          "leftalt",
+          "space"
+        ]
+      },
+      "lt": {
+        "type": "mouse_button",
+        "button": "right"
+      },
+      "rt": {
+        "type": "mouse_button",
+        "button": "left"
+      },
+      "r3": {
+        "type": "mouse_button",
+        "button": "middle"
+      },
+      "dpad_up": {
+        "type": "workspace_prev"
+      },
+      "dpad_down": {
+        "type": "workspace_next"
+      },
+      "dpad_left": {
+        "type": "theme_picker"
+      },
+      "dpad_right": {
+        "type": "theme_picker"
+      },
+      "c": {
+        "type": "key",
+        "keys": [
+          "leftmeta",
+          "f"
+        ]
+      },
+      "z": {
+        "type": "key",
+        "keys": [
+          "leftmeta",
+          "q"
+        ]
+      },
+      "home": {
+        "type": "exec",
+        "command": [
+          "rn-pad-steam",
+          "steam://open/bigpicture"
+        ]
+      },
+      "l3": {
+        "type": "keyboard"
+      }
+    },
+    "left_stick": {
+      "mode": "directions",
+      "deadzone": 0.45,
+      "up": {
+        "type": "scroll",
+        "direction": "up",
+        "repeat_ms": 50
+      },
+      "down": {
+        "type": "scroll",
+        "direction": "down",
+        "repeat_ms": 50
+      },
+      "left": {
+        "type": "key",
+        "keys": [
+          "left"
+        ],
+        "repeat_ms": 40
+      },
+      "right": {
+        "type": "key",
+        "keys": [
+          "right"
+        ],
+        "repeat_ms": 40
+      }
+    },
+    "right_stick": {
+      "mode": "mouse",
+      "deadzone": 0.06,
+      "sensitivity": 1300.0,
+      "exponent": 1.5
+    },
+    "workspace_count": 5
+  },
+  "chords": {
+    "toggle_tv": [
+      705,
+      318
+    ],
+    "toggle_game": [
+      319,
+      318
+    ],
+    "tv_off": [
+      704,
+      317
+    ]
+  },
+  "tv": {
+    "ip": "LGwebOSTV.local",
+    "mac": "00:11:22:33:44:55",
+    "broadcast": "255.255.255.255",
+    "port": 3000
+  },
+  "display": {
+    "monitor_output": "DP-1",
+    "tv_output": "HDMI-A-1",
+    "tv_scale": 2.0
+  }
+}

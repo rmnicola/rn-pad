@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Mute Steam UI audio while its window is on another workspace."""
+import json
+import subprocess
+import time
+
+
+def run_json(args):
+    try:
+        out = subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=2)
+        return json.loads(out.decode("utf-8", "replace") or "[]")
+    except Exception:
+        return None
+
+
+def steam_workspace():
+    clients = run_json(["hyprctl", "-j", "clients"])
+    if not isinstance(clients, list):
+        return None
+    candidates = []
+    for client in clients:
+        cls = (client.get("class") or "").lower()
+        title = (client.get("title") or "").lower()
+        if cls == "gamescope" and "steam" in title:
+            candidates.append(client)
+        elif cls == "steam" and ("steam" in title or "big picture" in title):
+            candidates.append(client)
+    for client in candidates:
+        ws = (client.get("workspace") or {}).get("id")
+        if isinstance(ws, int) and ws > 0:
+            return ws
+    return None
+
+
+def set_mute(index, mute):
+    try:
+        subprocess.run(
+            ["pactl", "set-sink-input-mute", str(index), "1" if mute else "0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def main():
+    muted_by_us = set()
+    seen_steam = False
+    missing_since = None
+    started = time.monotonic()
+
+    while True:
+        active = run_json(["hyprctl", "-j", "activeworkspace"])
+        active_id = active.get("id") if isinstance(active, dict) else None
+        ws = steam_workspace()
+
+        if ws is None:
+            should_mute = False
+            if seen_steam:
+                missing_since = missing_since or time.monotonic()
+                if time.monotonic() - missing_since > 5:
+                    break
+            elif time.monotonic() - started > 120:
+                break
+        else:
+            seen_steam = True
+            missing_since = None
+            should_mute = active_id is not None and ws != active_id
+
+        inputs = run_json(["pactl", "-f", "json", "list", "sink-inputs"])
+        present = set()
+        if isinstance(inputs, list):
+            for stream in inputs:
+                props = stream.get("properties") or {}
+                binary = str(props.get("application.process.binary", ""))
+                app = str(props.get("application.name", ""))
+                if binary != "steamwebhelper" and app != "Steam":
+                    continue
+                idx = stream.get("index")
+                if idx is None:
+                    continue
+                idx = str(idx)
+                present.add(idx)
+                muted = bool(stream.get("mute"))
+                if should_mute and not muted:
+                    set_mute(idx, True)
+                    muted_by_us.add(idx)
+                elif not should_mute and idx in muted_by_us and muted:
+                    set_mute(idx, False)
+                    muted_by_us.discard(idx)
+                elif not should_mute and idx in muted_by_us and not muted:
+                    muted_by_us.discard(idx)
+        for idx in list(muted_by_us - present):
+            muted_by_us.discard(idx)
+
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()

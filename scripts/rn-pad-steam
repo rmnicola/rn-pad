@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Launch Steam Big Picture inside gamescope using the active Hyprland output's
+# native resolution and refresh rate (DP-1 2560x1440@240, TV 3840x2160@120).
+set -euo pipefail
+
+# Follow the Omarchy system default audio output (analog by default) for all
+# Steam/game audio streams instead of letting Steam pick a different device.
+default_sink="$(pactl get-default-sink 2>/dev/null || true)"
+if [[ -n ${default_sink:-} ]]; then
+  export PULSE_SINK="$default_sink"
+fi
+
+print_only=0
+if [[ ${1:-} == --print ]]; then
+  print_only=1
+  shift
+fi
+
+if (($# == 0)); then
+  set -- steam://open/bigpicture
+fi
+
+read -r width height refresh description < <(
+  hyprctl -j monitors |
+    jq -r '([.[] | select(.focused == true)][0] //
+           [.[] | select(.disabled != true and (.dpmsStatus // true))][0] //
+           [.[] | select(.disabled != true)][0] //
+           {}) |
+           "\(.width // "") \(.height // "") \(.refreshRate // "") \(.description // "")"'
+)
+
+if [[ -z ${width:-} || -z ${height:-} || -z ${refresh:-} || $width == null ]]; then
+  echo "rn-pad-steam: nenhum monitor ativo encontrado no Hyprland" >&2
+  exit 1
+fi
+
+refresh_int=$(awk -v r="$refresh" 'BEGIN { printf "%d", int(r + 0.5) }')
+
+# HDR only on the TV, inside gamescope/Steam. Gamescope has no independent
+# bit-depth knob: its 10-bit path is the HDR10 one, so the monitor runs SDR
+# here (--adaptive-sync only) on top of the 10-bit SDR desktop output.
+# VRR is gamescope-only too; the desktop outputs run without VRR.
+hdr_args=()
+if [[ ${description:-} == *"LG TV"* ]]; then
+  hdr_args=(
+    --hdr-enabled
+    --hdr-itm-enabled
+    --hdr-sdr-content-nits 400
+    --hdr-itm-sdr-nits 400
+    --hdr-itm-target-nits 400
+  )
+fi
+
+cmd=(
+  /usr/bin/gamescope -f
+  -W "$width" -H "$height" -r "$refresh_int"
+  --adaptive-sync
+  "${hdr_args[@]}"
+  -- /usr/bin/steam -gamepadui "$@"
+)
+
+if ((print_only)); then
+  printf '%q ' "${cmd[@]}"
+  printf '\n'
+  exit 0
+fi
+
+# Mute Steam's UI audio while its window is not on the active workspace.
+if command -v rn-pad-steam-audio >/dev/null 2>&1 &&
+  ! pgrep -f '[r]n-pad-steam-audio' >/dev/null 2>&1; then
+  setsid rn-pad-steam-audio >/dev/null 2>&1 < /dev/null &
+fi
+
+exec uwsm-app -- "${cmd[@]}"
