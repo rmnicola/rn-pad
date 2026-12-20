@@ -48,10 +48,12 @@ daemon).
   systemctl --user status rn-pad.service   # logs: tail -f ~/.local/state/rn-pad/daemon.log
   ```
 
-- Release: `./scripts/release.sh [versao]` builds, tags and publishes a GitHub
-  release with the static binary (`rn-pad-linux-x86_64`) + sha256. Setup on a
-  new machine only needs to download that asset to `~/.local/bin/rn-pad`
-  (see Dotfiles `rn-setup`).
+- **Regra de releases (decisão do Rodrigo):** release novo só quando ele
+  mandar explicitamente. Commits e fixes vão para a `main` sem tag e sem
+  release — nunca crie tag/release automaticamente a partir de uma mudança.
+  Quando ele decidir, `./scripts/release.sh [versao]` builda, tagueia e
+  publica o binário (`rn-pad-linux-x86_64`) + sha256; o setup numa máquina
+  nova só baixa esse asset para `~/.local/bin/rn-pad` (ver Dotfiles).
 - Ainda pendente:
   - Encodar as regras da TV, serviço em background e RN-pad no Dotfiles/rn-setup.
 
