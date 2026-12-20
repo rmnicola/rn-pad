@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
 use rn_pad_core::config::{
-    default_config_path, default_osk_config_path, default_osk_state_path,
-    default_tv_client_key_path, Action, ButtonSpec, Config, ScrollDirection, StickConfig,
+    default_config_path, default_osk_config_path, default_osk_state_path, Action, ButtonSpec,
+    Config, ScrollDirection, StickConfig,
 };
 use rn_pad_core::keys::{
     button_spec_code, key_code_from_name, logical_button_code, mouse_button_code, BTN_DPAD_DOWN,
@@ -14,9 +14,7 @@ use rn_pad_core::keys::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,38 +52,6 @@ enum Command {
     Check,
     /// Print the built-in example config as JSON
     PrintDefaultConfig,
-    /// Control the LG WebOS TV over the LAN
-    Tv {
-        #[command(subcommand)]
-        command: TvCommand,
-    },
-    /// Switch the active display between the monitor and the TV
-    Display {
-        #[command(subcommand)]
-        command: DisplayCommand,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum DisplayCommand {
-    /// Use only the monitor (leaves the TV powered on)
-    Monitor,
-    /// Use only the TV (switches to it now)
-    Tv,
-    /// Toggle between monitor-only and TV-only
-    Toggle,
-}
-
-#[derive(Subcommand, Debug)]
-enum TvCommand {
-    /// Pair with the TV (accept the prompt on the TV); stores the client key
-    Pair,
-    /// Send Wake-on-LAN magic packet to the TV
-    On,
-    /// Turn the TV off via SSAP (no-op if it is already off)
-    Off,
-    /// Toggle TV power (Wake-on-LAN if off, SSAP turnOff if on)
-    Toggle,
 }
 
 fn main() {
@@ -111,51 +77,6 @@ fn real_main() -> Result<()> {
         Command::Run => {
             let config = load_config(&config_path)?;
             run_daemon(config)
-        }
-        Command::Tv { command } => {
-            let config = load_config(&config_path)?;
-            let tv = config
-                .tv
-                .as_ref()
-                .context("config has no `tv` section; add ip/mac first")?;
-            let key_path = default_tv_client_key_path();
-            match command {
-                TvCommand::Pair => {
-                    let key = rn_pad_core::tv::pair(&tv.ip, tv.port, &key_path)?;
-                    println!(
-                        "paireado com {}; client-key salvo em {}",
-                        tv.ip,
-                        key_path.display()
-                    );
-                    let _ = key;
-                }
-                TvCommand::On => {
-                    rn_pad_core::wol::wake_on_lan(&tv.mac, &tv.broadcast)?;
-                    println!(
-                        "WoL enviado para {} ({}) via {}",
-                        tv.mac, tv.ip, tv.broadcast
-                    );
-                }
-                TvCommand::Off => {
-                    let msg = rn_pad_core::display::turn_off_tv(&config)?;
-                    println!("{msg}");
-                }
-                TvCommand::Toggle => {
-                    let msg = rn_pad_core::display::toggle_tv_power(&config)?;
-                    println!("{msg}");
-                }
-            }
-            Ok(())
-        }
-        Command::Display { command } => {
-            let config = load_config(&config_path)?;
-            let msg = match command {
-                DisplayCommand::Monitor => rn_pad_core::display::switch_to_monitor(&config)?,
-                DisplayCommand::Tv => rn_pad_core::display::switch_to_tv(&config)?,
-                DisplayCommand::Toggle => rn_pad_core::display::toggle(&config)?,
-            };
-            println!("{msg}");
-            Ok(())
         }
     }
 }
@@ -184,22 +105,14 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             .map(|c| format!("{c:?}"))
             .unwrap_or_else(|| "desabilitado/inválido".to_string())
     );
-    println!(
-        "chord toggle_tv: {}",
-        chords
-            .toggle_tv
-            .as_ref()
-            .map(|c| format!("{c:?}"))
-            .unwrap_or_else(|| "desabilitado/inválido".to_string())
-    );
-    println!(
-        "chord tv_off: {}",
-        chords
-            .tv_off
-            .as_ref()
-            .map(|c| format!("{c:?}"))
-            .unwrap_or_else(|| "desabilitado/inválido".to_string())
-    );
+    for ec in &chords.exec_chords {
+        println!(
+            "chord exec {}: {:?} -> {}",
+            ec.name,
+            ec.codes,
+            ec.command.join(" ")
+        );
+    }
     match find_controller(&config.controller.name_contains)? {
         Some((path, dev)) => println!(
             "controle: {} ({})",
@@ -214,18 +127,6 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
     match VirtualOutput::new(&actions.keyboard_keys) {
         Ok(_) => println!("uinput: ok"),
         Err(err) => println!("uinput: erro ({err})"),
-    }
-    if let Some(tv) = &config.tv {
-        println!(
-            "TV: {} ({}) cliente-key={}",
-            tv.ip,
-            tv.mac,
-            if rn_pad_core::tv::load_key(&default_tv_client_key_path()).is_some() {
-                "presente"
-            } else {
-                "ausente (rode `rn-pad tv pair`)"
-            }
-        );
     }
     Ok(())
 }
@@ -250,7 +151,6 @@ enum CompiledAction {
     WorkspacePrev,
     WorkspaceNext,
     Keyboard,
-    ThemePicker,
     Exec {
         command: Vec<String>,
     },
@@ -322,7 +222,6 @@ fn compile_action(action: &Action) -> Result<CompiledAction> {
         Action::WorkspacePrev => CompiledAction::WorkspacePrev,
         Action::WorkspaceNext => CompiledAction::WorkspaceNext,
         Action::Keyboard => CompiledAction::Keyboard,
-        Action::ThemePicker => CompiledAction::ThemePicker,
         Action::Exec { command } => {
             if command.is_empty() {
                 bail!("ação exec sem comando");
@@ -442,11 +341,17 @@ fn compile_actions(config: &Config) -> Result<CompiledActions> {
     })
 }
 
+#[derive(Debug, Clone)]
+struct CompiledExecChord {
+    name: String,
+    codes: Vec<u16>,
+    command: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 struct CompiledChords {
     toggle_game: Option<Vec<u16>>,
-    toggle_tv: Option<Vec<u16>>,
-    tv_off: Option<Vec<u16>>,
+    exec_chords: Vec<CompiledExecChord>,
 }
 
 fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
@@ -458,7 +363,7 @@ fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
         match button_spec_code(spec) {
             Some(code) => codes.push(code),
             None => {
-                eprintln!("rn-pad: chord `{label}` desabilitado: botão não reconhecido: {spec:?}");
+                eprintln!("rn-pad: chord `{label}` desabilitado: botao nao reconhecido: {spec:?}");
                 return None;
             }
         }
@@ -467,10 +372,23 @@ fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
 }
 
 fn compile_chords(config: &Config) -> CompiledChords {
+    let mut exec_chords = Vec::new();
+    for (name, chord) in &config.chords.exec {
+        if chord.command.is_empty() {
+            eprintln!("rn-pad: chord exec `{name}` sem comando; ignorado");
+            continue;
+        }
+        if let Some(codes) = compile_chord(&chord.buttons, name) {
+            exec_chords.push(CompiledExecChord {
+                name: name.clone(),
+                codes,
+                command: chord.command.clone(),
+            });
+        }
+    }
     CompiledChords {
         toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
-        toggle_tv: compile_chord(&config.chords.toggle_tv, "toggle_tv"),
-        tv_off: compile_chord(&config.chords.tv_off, "tv_off"),
+        exec_chords,
     }
 }
 
@@ -834,17 +752,15 @@ struct Runtime {
     trigger_threshold: i32,
     game_active: bool,
     toggle_game_was: bool,
-    toggle_tv_was: bool,
-    tv_off_was: bool,
+    exec_chord_was: Vec<bool>,
     mouse_accum: (f64, f64),
     last_tick: Instant,
     dinput: bool,
     workspace_count: usize,
-    theme_picker_since: Option<Instant>,
-    theme_picker_until: Option<Instant>,
+    picker_since: Option<Instant>,
+    picker_until: Option<Instant>,
     keyboard: KeyboardState,
     config: Config,
-    tv_toggle_busy: Arc<AtomicBool>,
 }
 
 impl Runtime {
@@ -855,12 +771,13 @@ impl Runtime {
         chords: CompiledChords,
     ) -> Self {
         let mut chord_codes = HashSet::new();
-        for chord in [&chords.toggle_game, &chords.toggle_tv, &chords.tv_off]
-            .into_iter()
-            .flatten()
-        {
-            chord_codes.extend(chord.iter().copied());
+        if let Some(codes) = &chords.toggle_game {
+            chord_codes.extend(codes.iter().copied());
         }
+        for ec in &chords.exec_chords {
+            chord_codes.extend(ec.codes.iter().copied());
+        }
+        let exec_count = chords.exec_chords.len();
         Self {
             output,
             actions,
@@ -873,17 +790,15 @@ impl Runtime {
             trigger_threshold: config.desktop.trigger_threshold,
             game_active: false,
             toggle_game_was: false,
-            toggle_tv_was: false,
-            tv_off_was: false,
+            exec_chord_was: vec![false; exec_count],
             mouse_accum: (0.0, 0.0),
             last_tick: Instant::now(),
             dinput: config.controller.is_dinput(),
             workspace_count: config.desktop.workspace_count.max(1),
-            theme_picker_since: None,
-            theme_picker_until: None,
+            picker_since: None,
+            picker_until: None,
             keyboard: KeyboardState::default(),
             config: config.clone(),
-            tv_toggle_busy: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -959,7 +874,6 @@ impl Runtime {
         }
         match action {
             CompiledAction::Keyboard => self.enter_keyboard_mode(),
-            CompiledAction::ThemePicker => self.open_theme_picker(),
             CompiledAction::WorkspacePrev => self.cycle_workspace(-1),
             CompiledAction::WorkspaceNext => self.cycle_workspace(1),
             other => self.start_action(code, other),
@@ -1021,29 +935,22 @@ impl Runtime {
             }
             self.toggle_game_was = all;
         }
-        if let Some(chord) = self.chords.toggle_tv.clone() {
-            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
-            if all && !self.toggle_tv_was {
+        let mut to_fire: Vec<(String, Vec<String>)> = Vec::new();
+        for (i, ec) in self.chords.exec_chords.iter().enumerate() {
+            let all =
+                !ec.codes.is_empty() && ec.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.exec_chord_was[i] {
                 fired = true;
-                if self.desktop_enabled() {
-                    self.on_toggle_tv_chord();
-                } else {
-                    eprintln!("rn-pad: chord toggle_tv ignorado no modo jogo");
-                }
+                to_fire.push((ec.name.clone(), ec.command.clone()));
             }
-            self.toggle_tv_was = all;
+            self.exec_chord_was[i] = all;
         }
-        if let Some(chord) = self.chords.tv_off.clone() {
-            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
-            if all && !self.tv_off_was {
-                fired = true;
-                if self.desktop_enabled() {
-                    self.on_tv_off_chord();
-                } else {
-                    eprintln!("rn-pad: chord tv_off ignorado no modo jogo");
-                }
+        for (name, command) in to_fire {
+            if self.desktop_enabled() {
+                self.on_exec_chord(&name, &command);
+            } else {
+                eprintln!("rn-pad: chord exec `{name}` ignorado no modo jogo");
             }
-            self.tv_off_was = all;
         }
         fired
     }
@@ -1058,36 +965,11 @@ impl Runtime {
         }
     }
 
-    fn on_tv_off_chord(&mut self) {
-        if self.tv_toggle_busy.swap(true, Ordering::SeqCst) {
-            eprintln!("rn-pad: chord tv_off ignorado (operação da TV já em andamento)");
-            return;
+    fn on_exec_chord(&mut self, name: &str, command: &[String]) {
+        eprintln!("rn-pad: chord exec `{name}` -> {}", command.join(" "));
+        if let Err(err) = spawn_detached(command) {
+            eprintln!("rn-pad: falha no chord exec `{name}`: {err:#}");
         }
-        let config = self.config.clone();
-        let busy = self.tv_toggle_busy.clone();
-        thread::spawn(move || {
-            match rn_pad_core::display::turn_off_tv(&config) {
-                Ok(msg) => eprintln!("rn-pad: {msg}"),
-                Err(err) => eprintln!("rn-pad: falha no chord tv_off: {err:#}"),
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
-    }
-
-    fn on_toggle_tv_chord(&mut self) {
-        if self.tv_toggle_busy.swap(true, Ordering::SeqCst) {
-            eprintln!("rn-pad: chord toggle_tv ignorado (troca de display já em andamento)");
-            return;
-        }
-        let config = self.config.clone();
-        let busy = self.tv_toggle_busy.clone();
-        thread::spawn(move || {
-            match rn_pad_core::display::toggle(&config) {
-                Ok(msg) => eprintln!("rn-pad: {msg}"),
-                Err(err) => eprintln!("rn-pad: falha no chord toggle_tv: {err:#}"),
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
     }
 
     fn write_osk_state(&self) {
@@ -1249,9 +1131,9 @@ impl Runtime {
         }
     }
 
-    fn theme_picker_layer_present(&self) -> bool {
-        // omarchy-theme-switcher draws on the omarchy-image-selector layer;
-        // the shell menu route ("theme") uses omarchy-menu. Accept either.
+    fn picker_layer_present(&self) -> bool {
+        // Image pickers draw on the omarchy-image-selector layer (standalone
+        // selector and shell menu routes alike). Accept omarchy-menu too.
         match ProcessCommand::new("hyprctl").args(["layers"]).output() {
             Ok(out) if out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stdout);
@@ -1262,29 +1144,29 @@ impl Runtime {
         }
     }
 
-    fn clear_theme_picker(&mut self) {
-        self.theme_picker_since = None;
-        self.theme_picker_until = None;
+    fn clear_picker(&mut self) {
+        self.picker_since = None;
+        self.picker_until = None;
     }
 
-    fn theme_picker_is_open(&mut self) -> bool {
+    fn picker_is_open(&mut self) -> bool {
         let now = Instant::now();
-        if let (Some(since), Some(until)) = (self.theme_picker_since, self.theme_picker_until) {
+        if let (Some(since), Some(until)) = (self.picker_since, self.picker_until) {
             if now < until {
                 // The switcher takes a moment to put its layer up; trust the
                 // optimistic window briefly, then confirm via hyprctl.
                 if now.duration_since(since) < Duration::from_secs(6) {
                     return true;
                 }
-                if self.theme_picker_layer_present() {
-                    self.theme_picker_until = Some(now + Duration::from_secs(30));
+                if self.picker_layer_present() {
+                    self.picker_until = Some(now + Duration::from_secs(30));
                     return true;
                 }
-                self.clear_theme_picker();
+                self.clear_picker();
                 return false;
             }
         }
-        self.theme_picker_layer_present()
+        self.picker_layer_present()
     }
 
     fn emit_arrow_transition(&mut self, key: KeyCode, now: bool, was: bool) {
@@ -1308,50 +1190,11 @@ impl Runtime {
         for attempt in 1..=3 {
             self.picker_confirm_key(KeyCode::KEY_ENTER, "Enter (aplicar)");
             thread::sleep(Duration::from_millis(600));
-            if !self.theme_picker_layer_present() {
-                self.clear_theme_picker();
+            if !self.picker_layer_present() {
+                self.clear_picker();
                 return;
             }
             eprintln!("rn-pad: picker ainda aberto apos Enter (tentativa {attempt}/3)");
-        }
-    }
-
-    fn open_wallpaper_picker(&mut self) {
-        let now = Instant::now();
-        self.theme_picker_since = Some(now);
-        self.theme_picker_until = Some(now + Duration::from_secs(45));
-        eprintln!("rn-pad: abrindo picker de wallpapers do Omarchy");
-        // Summon via the shell IPC with source=backgrounds so the picker
-        // runs in backgroundMode and Enter applies directly (the standalone
-        // bg-switcher script opens a generic selector whose Enter only
-        // writes a selection file nobody consumes).
-        if let Err(err) = spawn_detached(&[
-            "omarchy-shell".to_string(),
-            "shell".to_string(),
-            "summon".to_string(),
-            "omarchy.image-picker".to_string(),
-            "{\"source\":\"backgrounds\"}".to_string(),
-        ]) {
-            eprintln!("rn-pad: falha ao abrir picker de wallpapers: {err:#}");
-        }
-    }
-
-    fn open_theme_picker(&mut self) {
-        let now = Instant::now();
-        self.theme_picker_since = Some(now);
-        self.theme_picker_until = Some(now + Duration::from_secs(45));
-        eprintln!("rn-pad: abrindo picker de temas do Omarchy");
-        // Same for themes: source=themes puts the picker in themeMode, so
-        // Enter runs omarchy-theme-set itself. The standalone switcher
-        // script opens a generic selector whose Enter applies nothing.
-        if let Err(err) = spawn_detached(&[
-            "omarchy-shell".to_string(),
-            "shell".to_string(),
-            "summon".to_string(),
-            "omarchy.image-picker".to_string(),
-            "{\"source\":\"themes\"}".to_string(),
-        ]) {
-            eprintln!("rn-pad: falha ao abrir picker de temas: {err:#}");
         }
     }
 
@@ -1441,15 +1284,12 @@ impl Runtime {
                     }
                     return;
                 }
-                if pressed
-                    && matches!(raw.code, 304 | 305 | 313 | 315)
-                    && self.theme_picker_is_open()
-                {
+                if pressed && matches!(raw.code, 304 | 305 | 313 | 315) && self.picker_is_open() {
                     // Picker open: A/Start/RT confirm (Enter), B cancels (Esc).
                     // Mouse clicks do not select rows in the image picker.
                     if raw.code == 305 {
                         self.picker_confirm_key(KeyCode::KEY_ESC, "Esc (fechar)");
-                        self.clear_theme_picker();
+                        self.clear_picker();
                     } else {
                         self.picker_confirm_enter();
                     }
@@ -1518,7 +1358,7 @@ impl Runtime {
                 }
                 match raw.code {
                     AXIS_HAT0X => {
-                        let picker_open = self.theme_picker_is_open();
+                        let picker_open = self.picker_is_open();
                         if picker_open {
                             self.emit_arrow_transition(
                                 KeyCode::KEY_LEFT,
@@ -1530,19 +1370,13 @@ impl Runtime {
                                 raw.value > 0,
                                 previous.map(|p| p > 0).unwrap_or(false),
                             );
-                        } else if self.active_inputs.contains(&319)
-                            && ((raw.value < 0 && !previous.map(|p| p < 0).unwrap_or(false))
-                                || (raw.value > 0 && !previous.map(|p| p > 0).unwrap_or(false)))
-                        {
-                            // M1 held + D-pad left/right: wallpaper picker.
-                            self.open_wallpaper_picker();
                         } else {
                             self.set_input_state(BTN_DPAD_LEFT, raw.value < 0);
                             self.set_input_state(BTN_DPAD_RIGHT, raw.value > 0);
                         }
                     }
                     AXIS_HAT0Y => {
-                        let picker_open = self.theme_picker_is_open();
+                        let picker_open = self.picker_is_open();
                         if picker_open {
                             self.emit_arrow_transition(
                                 KeyCode::KEY_UP,
@@ -1573,7 +1407,7 @@ impl Runtime {
                         let was_held = previous
                             .map(|p| p >= self.trigger_threshold)
                             .unwrap_or(false);
-                        if held && !was_held && self.theme_picker_is_open() {
+                        if held && !was_held && self.picker_is_open() {
                             self.picker_confirm_enter();
                         } else {
                             self.set_input_state(BTN_RT, held);
@@ -1743,13 +1577,8 @@ fn run_daemon(config: Config) -> Result<()> {
     }
 
     eprintln!(
-        "rn-pad: daemon iniciado; procurando controle contendo `{}`; config TV={}",
+        "rn-pad: daemon iniciado; procurando controle contendo `{}`",
         config.controller.name_contains,
-        config
-            .tv
-            .as_ref()
-            .map(|tv| tv.ip.as_str())
-            .unwrap_or("não configurada")
     );
 
     const TICK_INTERVAL: Duration = Duration::from_millis(4);
