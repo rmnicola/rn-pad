@@ -1,0 +1,17 @@
+[Unit]
+Description=RN-pad controller daemon (Flydigi to virtual keyboard/mouse, TV/display control)
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/rn-pad run
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:%h/.local/state/rn-pad/daemon.log
+StandardError=append:%h/.local/state/rn-pad/daemon.log
+
+[Install]
+WantedBy=graphical-session.target

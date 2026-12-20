@@ -1,0 +1,12 @@
+[package]
+name = "rn-pad-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = "0.21"
+evdev = "0.13"

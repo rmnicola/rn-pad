@@ -1,0 +1,1852 @@
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use evdev::uinput::VirtualDevice;
+use evdev::{AttributeSet, Device, EventType, InputEvent, KeyCode, RelativeAxisCode};
+use rn_pad_core::config::{
+    default_config_path, default_osk_config_path, default_osk_state_path,
+    default_tv_client_key_path, Action, ButtonSpec, Config, ScrollDirection, StickConfig,
+};
+use rn_pad_core::keys::{
+    button_spec_code, key_code_from_name, logical_button_code, mouse_button_code, BTN_DPAD_DOWN,
+    BTN_DPAD_LEFT, BTN_DPAD_RIGHT, BTN_DPAD_UP, BTN_LT, BTN_RT, STICK_LEFT_DOWN, STICK_LEFT_LEFT,
+    STICK_LEFT_RIGHT, STICK_LEFT_UP,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const AXIS_X: u16 = 0;
+const AXIS_Y: u16 = 1;
+const AXIS_Z: u16 = 2;
+const AXIS_RX: u16 = 3;
+const AXIS_RY: u16 = 4;
+const AXIS_RZ: u16 = 5;
+const AXIS_GAS: u16 = 9;
+const AXIS_BRAKE: u16 = 10;
+const AXIS_HAT0X: u16 = 16;
+const AXIS_HAT0Y: u16 = 17;
+const CHORD_ACTION_GRACE: Duration = Duration::from_millis(80);
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "rn-pad",
+    about = "RN-pad controller daemon and TV/display helper"
+)]
+struct Cli {
+    /// Path to the JSON config (default: $XDG_CONFIG_HOME/rn-pad/config.json)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run the controller daemon (default)
+    Run,
+    /// Validate config and show detected controller/uinput state
+    Check,
+    /// Print the built-in example config as JSON
+    PrintDefaultConfig,
+    /// Control the LG WebOS TV over the LAN
+    Tv {
+        #[command(subcommand)]
+        command: TvCommand,
+    },
+    /// Switch the active display between the monitor and the TV
+    Display {
+        #[command(subcommand)]
+        command: DisplayCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DisplayCommand {
+    /// Use only the monitor (leaves the TV powered on)
+    Monitor,
+    /// Use only the TV (switches to it now)
+    Tv,
+    /// Toggle between monitor-only and TV-only
+    Toggle,
+}
+
+#[derive(Subcommand, Debug)]
+enum TvCommand {
+    /// Pair with the TV (accept the prompt on the TV); stores the client key
+    Pair,
+    /// Send Wake-on-LAN magic packet to the TV
+    On,
+    /// Turn the TV off via SSAP (no-op if it is already off)
+    Off,
+    /// Toggle TV power (Wake-on-LAN if off, SSAP turnOff if on)
+    Toggle,
+}
+
+fn main() {
+    if let Err(err) = real_main() {
+        eprintln!("rn-pad: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or_else(default_config_path);
+
+    match cli.command.unwrap_or(Command::Run) {
+        Command::PrintDefaultConfig => {
+            println!("{}", Config::default_json());
+            Ok(())
+        }
+        Command::Check => {
+            let config = load_config(&config_path)?;
+            check_config(&config, &config_path)
+        }
+        Command::Run => {
+            let config = load_config(&config_path)?;
+            run_daemon(config)
+        }
+        Command::Tv { command } => {
+            let config = load_config(&config_path)?;
+            let tv = config
+                .tv
+                .as_ref()
+                .context("config has no `tv` section; add ip/mac first")?;
+            let key_path = default_tv_client_key_path();
+            match command {
+                TvCommand::Pair => {
+                    let key = rn_pad_core::tv::pair(&tv.ip, tv.port, &key_path)?;
+                    println!(
+                        "paireado com {}; client-key salvo em {}",
+                        tv.ip,
+                        key_path.display()
+                    );
+                    let _ = key;
+                }
+                TvCommand::On => {
+                    rn_pad_core::wol::wake_on_lan(&tv.mac, &tv.broadcast)?;
+                    println!(
+                        "WoL enviado para {} ({}) via {}",
+                        tv.mac, tv.ip, tv.broadcast
+                    );
+                }
+                TvCommand::Off => {
+                    let msg = rn_pad_core::display::turn_off_tv(&config)?;
+                    println!("{msg}");
+                }
+                TvCommand::Toggle => {
+                    let msg = rn_pad_core::display::toggle_tv_power(&config)?;
+                    println!("{msg}");
+                }
+            }
+            Ok(())
+        }
+        Command::Display { command } => {
+            let config = load_config(&config_path)?;
+            let msg = match command {
+                DisplayCommand::Monitor => rn_pad_core::display::switch_to_monitor(&config)?,
+                DisplayCommand::Tv => rn_pad_core::display::switch_to_tv(&config)?,
+                DisplayCommand::Toggle => rn_pad_core::display::toggle(&config)?,
+            };
+            println!("{msg}");
+            Ok(())
+        }
+    }
+}
+
+fn load_config(path: &Path) -> Result<Config> {
+    if !path.exists() {
+        bail!(
+            "config não encontrado em {}. Gere um exemplo com: rn-pad print-default-config > {}",
+            path.display(),
+            path.display()
+        );
+    }
+    Config::from_path(path)
+}
+
+fn check_config(config: &Config, path: &Path) -> Result<()> {
+    println!("config: {}", path.display());
+    let actions = compile_actions(config)?;
+    println!("ações compiladas: {}", actions.input_actions.len());
+    let chords = compile_chords(config);
+    println!(
+        "chord toggle_game: {}",
+        chords
+            .toggle_game
+            .as_ref()
+            .map(|c| format!("{c:?}"))
+            .unwrap_or_else(|| "desabilitado/inválido".to_string())
+    );
+    println!(
+        "chord toggle_tv: {}",
+        chords
+            .toggle_tv
+            .as_ref()
+            .map(|c| format!("{c:?}"))
+            .unwrap_or_else(|| "desabilitado/inválido".to_string())
+    );
+    println!(
+        "chord tv_off: {}",
+        chords
+            .tv_off
+            .as_ref()
+            .map(|c| format!("{c:?}"))
+            .unwrap_or_else(|| "desabilitado/inválido".to_string())
+    );
+    match find_controller(&config.controller.name_contains)? {
+        Some((path, dev)) => println!(
+            "controle: {} ({})",
+            dev.name().unwrap_or("?"),
+            path.display()
+        ),
+        None => println!(
+            "controle: não encontrado ({})",
+            config.controller.name_contains
+        ),
+    }
+    match VirtualOutput::new(&actions.keyboard_keys) {
+        Ok(_) => println!("uinput: ok"),
+        Err(err) => println!("uinput: erro ({err})"),
+    }
+    if let Some(tv) = &config.tv {
+        println!(
+            "TV: {} ({}) cliente-key={}",
+            tv.ip,
+            tv.mac,
+            if rn_pad_core::tv::load_key(&default_tv_client_key_path()).is_some() {
+                "presente"
+            } else {
+                "ausente (rode `rn-pad tv pair`)"
+            }
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Config compilation / mode state
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum CompiledAction {
+    Key {
+        keys: Vec<KeyCode>,
+        repeat: Option<Duration>,
+    },
+    MouseButton {
+        button: KeyCode,
+    },
+    Scroll {
+        up: bool,
+        repeat: Option<Duration>,
+    },
+    WorkspacePrev,
+    WorkspaceNext,
+    Keyboard,
+    ThemePicker,
+    Exec {
+        command: Vec<String>,
+    },
+    None,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledActions {
+    input_actions: HashMap<u16, CompiledAction>,
+    keyboard_keys: Vec<KeyCode>,
+    right_mouse: Option<RightMouse>,
+    left_deadzone: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RightMouse {
+    deadzone: f32,
+    sensitivity: f32,
+    exponent: f32,
+}
+
+fn mouse_step(x: f64, y: f64, mouse: RightMouse, dt: f64) -> (f64, f64) {
+    let deadzone = (mouse.deadzone as f64).clamp(0.0, 0.95);
+    let exponent = (mouse.exponent as f64).max(1.0);
+    let sensitivity = (mouse.sensitivity as f64).max(0.0);
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    if x.abs() > deadzone {
+        let sign = x.signum();
+        let mag = ((x.abs() - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+        dx = sign * mag.powf(exponent) * sensitivity * dt;
+    }
+    if y.abs() > deadzone {
+        let sign = y.signum();
+        let mag = ((y.abs() - deadzone) / (1.0 - deadzone)).clamp(0.0, 1.0);
+        dy = sign * mag.powf(exponent) * sensitivity * dt;
+    }
+    (dx, dy)
+}
+
+fn compile_action(action: &Action) -> Result<CompiledAction> {
+    Ok(match action {
+        Action::Key { keys, repeat_ms } => {
+            let mut codes = Vec::with_capacity(keys.len());
+            for name in keys {
+                let code = key_code_from_name(name)
+                    .ok_or_else(|| anyhow!("tecla desconhecida no config: `{name}`"))?;
+                codes.push(code);
+            }
+            if codes.is_empty() {
+                CompiledAction::None
+            } else {
+                CompiledAction::Key {
+                    keys: codes,
+                    repeat: repeat_ms.map(Duration::from_millis),
+                }
+            }
+        }
+        Action::MouseButton { button } => CompiledAction::MouseButton {
+            button: mouse_button_code(*button),
+        },
+        Action::Scroll {
+            direction,
+            repeat_ms,
+        } => CompiledAction::Scroll {
+            up: matches!(direction, ScrollDirection::Up),
+            repeat: repeat_ms.map(Duration::from_millis),
+        },
+        Action::WorkspacePrev => CompiledAction::WorkspacePrev,
+        Action::WorkspaceNext => CompiledAction::WorkspaceNext,
+        Action::Keyboard => CompiledAction::Keyboard,
+        Action::ThemePicker => CompiledAction::ThemePicker,
+        Action::Exec { command } => {
+            if command.is_empty() {
+                bail!("ação exec sem comando");
+            }
+            CompiledAction::Exec {
+                command: command.clone(),
+            }
+        }
+        Action::None => CompiledAction::None,
+    })
+}
+
+fn compile_actions(config: &Config) -> Result<CompiledActions> {
+    let mut input_actions = HashMap::new();
+    let mut keyboard_keys = Vec::new();
+    for (name, action) in &config.desktop.buttons {
+        let code = logical_button_code(name)
+            .ok_or_else(|| anyhow!("botão desconhecido no config: `{name}`"))?;
+        let compiled = compile_action(action)?;
+        if let CompiledAction::Key { keys, .. } = &compiled {
+            for key in keys {
+                if !keyboard_keys.contains(key) {
+                    keyboard_keys.push(*key);
+                }
+            }
+        }
+        input_actions.insert(code, compiled);
+    }
+
+    // Keys needed by the built-in on-screen keyboard.
+    let mut osk_names: Vec<String> = Vec::new();
+    for c in 'a'..='z' {
+        osk_names.push(c.to_string());
+    }
+    for c in '0'..='9' {
+        osk_names.push(c.to_string());
+    }
+    for name in [
+        "semicolon",
+        "comma",
+        "dot",
+        "minus",
+        "equal",
+        "leftbrace",
+        "rightbrace",
+        "backslash",
+        "apostrophe",
+        "grave",
+        "space",
+        "enter",
+        "tab",
+        "backspace",
+        "leftshift",
+        "left",
+        "right",
+        "up",
+        "down",
+    ] {
+        osk_names.push(name.to_string());
+    }
+    for name in osk_names {
+        if let Some(key) = key_code_from_name(&name) {
+            if !keyboard_keys.contains(&key) {
+                keyboard_keys.push(key);
+            }
+        }
+    }
+
+    let mut left_deadzone = None;
+    if let StickConfig::Directions {
+        deadzone,
+        up,
+        down,
+        left,
+        right,
+    } = &config.desktop.left_stick
+    {
+        left_deadzone = Some(*deadzone);
+        for (code, action) in [
+            (STICK_LEFT_UP, up),
+            (STICK_LEFT_DOWN, down),
+            (STICK_LEFT_LEFT, left),
+            (STICK_LEFT_RIGHT, right),
+        ] {
+            if let Some(action) = action {
+                let compiled = compile_action(action)?;
+                if let CompiledAction::Key { keys, .. } = &compiled {
+                    for key in keys {
+                        if !keyboard_keys.contains(key) {
+                            keyboard_keys.push(*key);
+                        }
+                    }
+                }
+                input_actions.insert(code, compiled);
+            }
+        }
+    }
+
+    let right_mouse = match &config.desktop.right_stick {
+        StickConfig::Mouse {
+            deadzone,
+            sensitivity,
+            exponent,
+        } => Some(RightMouse {
+            deadzone: *deadzone,
+            sensitivity: *sensitivity,
+            exponent: *exponent,
+        }),
+        _ => None,
+    };
+
+    Ok(CompiledActions {
+        input_actions,
+        keyboard_keys,
+        right_mouse,
+        left_deadzone,
+    })
+}
+
+#[derive(Debug, Default)]
+struct CompiledChords {
+    toggle_game: Option<Vec<u16>>,
+    toggle_tv: Option<Vec<u16>>,
+    tv_off: Option<Vec<u16>>,
+}
+
+fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
+    if specs.is_empty() {
+        return None;
+    }
+    let mut codes = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match button_spec_code(spec) {
+            Some(code) => codes.push(code),
+            None => {
+                eprintln!("rn-pad: chord `{label}` desabilitado: botão não reconhecido: {spec:?}");
+                return None;
+            }
+        }
+    }
+    Some(codes)
+}
+
+fn compile_chords(config: &Config) -> CompiledChords {
+    CompiledChords {
+        toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
+        toggle_tv: compile_chord(&config.chords.toggle_tv, "toggle_tv"),
+        tv_off: compile_chord(&config.chords.tv_off, "tv_off"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// uinput virtual devices
+// ---------------------------------------------------------------------------
+
+struct VirtualOutput {
+    keyboard: VirtualDevice,
+    mouse: VirtualDevice,
+}
+
+impl VirtualOutput {
+    fn new(keyboard_keys: &[KeyCode]) -> Result<Self> {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        for key in keyboard_keys {
+            keys.insert(*key);
+        }
+        if keyboard_keys.is_empty() {
+            keys.insert(KeyCode::KEY_A);
+        }
+
+        let mut mouse_keys = AttributeSet::<KeyCode>::new();
+        for button in [
+            KeyCode::BTN_LEFT,
+            KeyCode::BTN_RIGHT,
+            KeyCode::BTN_MIDDLE,
+            KeyCode::BTN_SIDE,
+            KeyCode::BTN_EXTRA,
+        ] {
+            mouse_keys.insert(button);
+        }
+
+        let mut rel = AttributeSet::<RelativeAxisCode>::new();
+        rel.insert(RelativeAxisCode::REL_X);
+        rel.insert(RelativeAxisCode::REL_Y);
+        rel.insert(RelativeAxisCode::REL_WHEEL);
+
+        let keyboard = VirtualDevice::builder()
+            .context("abrindo /dev/uinput para teclado virtual")?
+            .name("rn-pad keyboard")
+            .with_keys(&keys)
+            .context("configurando teclas do teclado virtual")?
+            .build()
+            .context("criando teclado virtual via uinput")?;
+
+        let mouse = VirtualDevice::builder()
+            .context("abrindo /dev/uinput para mouse virtual")?
+            .name("rn-pad mouse")
+            .with_keys(&mouse_keys)
+            .context("configurando botões do mouse virtual")?
+            .with_relative_axes(&rel)
+            .context("configurando eixos do mouse virtual")?
+            .build()
+            .context("criando mouse virtual via uinput")?;
+
+        Ok(Self { keyboard, mouse })
+    }
+
+    fn key_chord(&mut self, keys: &[KeyCode], pressed: bool) -> Result<()> {
+        let events: Vec<InputEvent> = if pressed {
+            keys.iter()
+                .map(|k| InputEvent::new(EventType::KEY.0, k.code(), 1))
+                .collect()
+        } else {
+            keys.iter()
+                .rev()
+                .map(|k| InputEvent::new(EventType::KEY.0, k.code(), 0))
+                .collect()
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.keyboard
+            .emit(&events)
+            .context("emitindo chord de teclas virtual")
+    }
+
+    fn mouse_button(&mut self, button: KeyCode, pressed: bool) -> Result<()> {
+        let value = if pressed { 1 } else { 0 };
+        self.mouse
+            .emit(&[InputEvent::new(EventType::KEY.0, button.code(), value)])
+            .context("emitindo botão do mouse virtual")
+    }
+
+    fn mouse_move(&mut self, dx: i32, dy: i32) -> Result<()> {
+        let mut events = Vec::new();
+        if dx != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_X.0,
+                dx,
+            ));
+        }
+        if dy != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_Y.0,
+                dy,
+            ));
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.mouse.emit(&events).context("movendo mouse virtual")
+    }
+
+    fn mouse_wheel(&mut self, up: bool) -> Result<()> {
+        let value = if up { 1 } else { -1 };
+        self.mouse
+            .emit(&[InputEvent::new(
+                EventType::RELATIVE.0,
+                RelativeAxisCode::REL_WHEEL.0,
+                value,
+            )])
+            .context("emitindo scroll do mouse virtual")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Controller reader + Hyprland game watcher
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct RawEvent {
+    event_type: u16,
+    code: u16,
+    value: i32,
+}
+
+enum Msg {
+    Event(RawEvent),
+    ControllerConnected(String),
+    ControllerLost(String),
+}
+
+fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
+    for (path, dev) in evdev::enumerate() {
+        if let Some(name) = dev.name() {
+            if name.contains(name_contains) {
+                return Ok(Some((path, dev)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn controller_thread(tx: Sender<Msg>, name_contains: String) {
+    loop {
+        match find_controller(&name_contains) {
+            Ok(Some((_path, mut dev))) => {
+                let name = dev.name().unwrap_or("controller").to_string();
+                let _ = tx.send(Msg::ControllerConnected(name));
+                loop {
+                    match dev.fetch_events() {
+                        Ok(events) => {
+                            for ev in events {
+                                let raw = RawEvent {
+                                    event_type: ev.event_type().0,
+                                    code: ev.code(),
+                                    value: ev.value(),
+                                };
+                                if tx.send(Msg::Event(raw)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Msg::ControllerLost(err.to_string()));
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(err) => {
+                let _ = tx.send(Msg::ControllerLost(err.to_string()));
+                thread::sleep(Duration::from_millis(1000));
+            }
+        }
+        thread::sleep(Duration::from_millis(700));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime
+// ---------------------------------------------------------------------------
+
+struct ActiveAction {
+    action: CompiledAction,
+    next_repeat: Option<Instant>,
+}
+
+fn char_to_key(ch: char) -> Option<(KeyCode, bool)> {
+    let (name, shift) = match ch {
+        'a'..='z' => (ch.to_string(), false),
+        'A'..='Z' => (ch.to_ascii_lowercase().to_string(), true),
+        '0'..='9' => (ch.to_string(), false),
+        '!' => ("1".to_string(), true),
+        '@' => ("2".to_string(), true),
+        '#' => ("3".to_string(), true),
+        '$' => ("4".to_string(), true),
+        '%' => ("5".to_string(), true),
+        '^' => ("6".to_string(), true),
+        '&' => ("7".to_string(), true),
+        '*' => ("8".to_string(), true),
+        '(' => ("9".to_string(), true),
+        ')' => ("0".to_string(), true),
+        '[' => ("leftbrace".to_string(), false),
+        ']' => ("rightbrace".to_string(), false),
+        '{' => ("leftbrace".to_string(), true),
+        '}' => ("rightbrace".to_string(), true),
+        '\\' => ("backslash".to_string(), false),
+        '|' => ("backslash".to_string(), true),
+        ';' => ("semicolon".to_string(), false),
+        ':' => ("semicolon".to_string(), true),
+        '\'' => ("apostrophe".to_string(), false),
+        '"' => ("apostrophe".to_string(), true),
+        ',' => ("comma".to_string(), false),
+        '<' => ("comma".to_string(), true),
+        '.' => ("dot".to_string(), false),
+        '>' => ("dot".to_string(), true),
+        '/' => ("slash".to_string(), false),
+        '?' => ("slash".to_string(), true),
+        '`' => ("grave".to_string(), false),
+        '~' => ("grave".to_string(), true),
+        '-' => ("minus".to_string(), false),
+        '_' => ("minus".to_string(), true),
+        '=' => ("equal".to_string(), false),
+        '+' => ("equal".to_string(), true),
+        ' ' => ("space".to_string(), false),
+        _ => return None,
+    };
+    Some((key_code_from_name(&name)?, shift))
+}
+
+// Steam-inspired layout. Tokens longer than one char are special keys;
+// single-char tokens are emitted through char_to_key (with the symbol
+// mapping below applied while LB is held / Shift is active).
+const OSK_ROWS: &[&[&str]] = &[
+    &[
+        "`",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "0",
+        "-",
+        "=",
+        "Backspace",
+    ],
+    &[
+        "Tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", "\\",
+    ],
+    &[
+        "Caps", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "Enter",
+    ],
+    &[
+        "Shift", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "Shift",
+    ],
+    &["Space", "Left", "Right", "Up", "Down", "Close"],
+];
+
+fn symbol_of(ch: char) -> char {
+    match ch {
+        '`' => '~',
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        other => other,
+    }
+}
+
+fn spawn_detached(command: &[String]) -> Result<()> {
+    if command.is_empty() {
+        bail!("ação exec sem comando");
+    }
+    let child = ProcessCommand::new("setsid")
+        .arg("-f")
+        .arg(&command[0])
+        .args(&command[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("executando {}", command.join(" ")))?;
+    thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn workspace_target(id: i64, delta: i64, slots: i64) -> i64 {
+    let slots = slots.max(1);
+    // Omarchy gives every monitor a block of 10 global workspace ids
+    // (DP-1: 1-10, HDMI-A-1: 11-20, ...).
+    let base = ((id - 1).div_euclid(10)) * 10;
+    let slot = (id - base).clamp(1, slots);
+    let next_slot = ((slot - 1 + delta).rem_euclid(slots)) + 1;
+    base + next_slot
+}
+
+struct KeyboardState {
+    active: bool,
+    row: usize,
+    col: usize,
+    shift: bool,
+    trigger_shift: bool,
+    trigger_symbols: bool,
+    osk_child: Option<Child>,
+}
+
+impl Default for KeyboardState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            row: 0,
+            col: 0,
+            shift: false,
+            trigger_shift: false,
+            trigger_symbols: false,
+            osk_child: None,
+        }
+    }
+}
+
+struct Runtime {
+    output: VirtualOutput,
+    actions: CompiledActions,
+    chords: CompiledChords,
+    active_inputs: HashSet<u16>,
+    active_actions: HashMap<u16, ActiveAction>,
+    chord_codes: HashSet<u16>,
+    pending_chord_actions: HashMap<u16, Instant>,
+    axes: HashMap<u16, i32>,
+    trigger_threshold: i32,
+    game_active: bool,
+    toggle_game_was: bool,
+    toggle_tv_was: bool,
+    tv_off_was: bool,
+    mouse_accum: (f64, f64),
+    last_tick: Instant,
+    dinput: bool,
+    workspace_count: usize,
+    theme_picker_since: Option<Instant>,
+    theme_picker_until: Option<Instant>,
+    keyboard: KeyboardState,
+    config: Config,
+    tv_toggle_busy: Arc<AtomicBool>,
+}
+
+impl Runtime {
+    fn new(
+        config: &Config,
+        output: VirtualOutput,
+        actions: CompiledActions,
+        chords: CompiledChords,
+    ) -> Self {
+        let mut chord_codes = HashSet::new();
+        for chord in [&chords.toggle_game, &chords.toggle_tv, &chords.tv_off]
+            .into_iter()
+            .flatten()
+        {
+            chord_codes.extend(chord.iter().copied());
+        }
+        Self {
+            output,
+            actions,
+            chords,
+            active_inputs: HashSet::new(),
+            active_actions: HashMap::new(),
+            chord_codes,
+            pending_chord_actions: HashMap::new(),
+            axes: HashMap::new(),
+            trigger_threshold: config.desktop.trigger_threshold,
+            game_active: false,
+            toggle_game_was: false,
+            toggle_tv_was: false,
+            tv_off_was: false,
+            mouse_accum: (0.0, 0.0),
+            last_tick: Instant::now(),
+            dinput: config.controller.is_dinput(),
+            workspace_count: config.desktop.workspace_count.max(1),
+            theme_picker_since: None,
+            theme_picker_until: None,
+            keyboard: KeyboardState::default(),
+            config: config.clone(),
+            tv_toggle_busy: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn desktop_enabled(&self) -> bool {
+        !self.game_active
+    }
+
+    fn stop_all_actions(&mut self) {
+        self.pending_chord_actions.clear();
+        let keys: Vec<u16> = self.active_actions.keys().copied().collect();
+        for code in keys {
+            if let Some(active) = self.active_actions.remove(&code) {
+                self.emit_release(&active.action);
+            }
+        }
+        self.mouse_accum = (0.0, 0.0);
+    }
+
+    fn emit_release(&mut self, action: &CompiledAction) {
+        match action {
+            CompiledAction::Key { keys, .. } => {
+                let _ = self.output.key_chord(keys, false);
+            }
+            CompiledAction::MouseButton { button } => {
+                let _ = self.output.mouse_button(*button, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn start_action(&mut self, code: u16, action: CompiledAction) {
+        if matches!(action, CompiledAction::None) {
+            return;
+        }
+        let next_repeat = match &action {
+            CompiledAction::Key { repeat, .. } | CompiledAction::Scroll { repeat, .. } => {
+                repeat.map(|d| Instant::now() + d)
+            }
+            _ => None,
+        };
+        match &action {
+            CompiledAction::Key { keys, .. } => {
+                let _ = self.output.key_chord(keys, true);
+            }
+            CompiledAction::MouseButton { button } => {
+                let _ = self.output.mouse_button(*button, true);
+            }
+            CompiledAction::Scroll { up, .. } => {
+                let _ = self.output.mouse_wheel(*up);
+            }
+            CompiledAction::Exec { command } => {
+                if let Err(err) = spawn_detached(command) {
+                    eprintln!("rn-pad: falha ao executar `{}`: {err:#}", command.join(" "));
+                }
+            }
+            _ => {}
+        }
+        if matches!(action, CompiledAction::Exec { .. }) {
+            return;
+        }
+        self.active_actions.insert(
+            code,
+            ActiveAction {
+                action,
+                next_repeat,
+            },
+        );
+    }
+
+    fn execute_input_action(&mut self, code: u16, action: CompiledAction) {
+        if matches!(action, CompiledAction::None) {
+            return;
+        }
+        match action {
+            CompiledAction::Keyboard => self.enter_keyboard_mode(),
+            CompiledAction::ThemePicker => self.open_theme_picker(),
+            CompiledAction::WorkspacePrev => self.cycle_workspace(-1),
+            CompiledAction::WorkspaceNext => self.cycle_workspace(1),
+            other => self.start_action(code, other),
+        }
+    }
+
+    fn set_input_state(&mut self, code: u16, pressed: bool) {
+        let changed = if pressed {
+            self.active_inputs.insert(code)
+        } else {
+            self.active_inputs.remove(&code)
+        };
+        if !changed {
+            return;
+        }
+        if pressed {
+            // Chords take precedence over standalone actions, including when
+            // the chord uses a button that is also a normal action (R3).
+            let chord_fired = self.check_chords();
+            if chord_fired {
+                self.pending_chord_actions.remove(&code);
+                return;
+            }
+            if self.chord_codes.contains(&code) {
+                if self.desktop_enabled() && self.actions.input_actions.contains_key(&code) {
+                    self.pending_chord_actions
+                        .insert(code, Instant::now() + CHORD_ACTION_GRACE);
+                }
+                return;
+            }
+            if self.desktop_enabled() {
+                if let Some(action) = self.actions.input_actions.get(&code).cloned() {
+                    self.execute_input_action(code, action);
+                }
+            }
+            return;
+        }
+        let had_pending = self.pending_chord_actions.remove(&code).is_some();
+        if had_pending {
+            // A quick tap on a chord key (R3) still runs its normal action.
+            if self.desktop_enabled() {
+                if let Some(action) = self.actions.input_actions.get(&code).cloned() {
+                    self.execute_input_action(code, action);
+                }
+            }
+        } else if let Some(active) = self.active_actions.remove(&code) {
+            self.emit_release(&active.action);
+        }
+        self.check_chords();
+    }
+
+    fn check_chords(&mut self) -> bool {
+        let mut fired = false;
+        if let Some(chord) = self.chords.toggle_game.clone() {
+            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.toggle_game_was {
+                self.on_toggle_game_chord();
+                fired = true;
+            }
+            self.toggle_game_was = all;
+        }
+        if let Some(chord) = self.chords.toggle_tv.clone() {
+            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.toggle_tv_was {
+                fired = true;
+                if self.desktop_enabled() {
+                    self.on_toggle_tv_chord();
+                } else {
+                    eprintln!("rn-pad: chord toggle_tv ignorado no modo jogo");
+                }
+            }
+            self.toggle_tv_was = all;
+        }
+        if let Some(chord) = self.chords.tv_off.clone() {
+            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.tv_off_was {
+                fired = true;
+                if self.desktop_enabled() {
+                    self.on_tv_off_chord();
+                } else {
+                    eprintln!("rn-pad: chord tv_off ignorado no modo jogo");
+                }
+            }
+            self.tv_off_was = all;
+        }
+        fired
+    }
+
+    fn on_toggle_game_chord(&mut self) {
+        self.game_active = !self.game_active;
+        self.stop_all_actions();
+        if self.game_active {
+            eprintln!("rn-pad: modo jogo ATIVADO — atalhos de desktop desligados");
+        } else {
+            eprintln!("rn-pad: modo jogo DESATIVADO — atalhos de desktop religados");
+        }
+    }
+
+    fn on_tv_off_chord(&mut self) {
+        if self.tv_toggle_busy.swap(true, Ordering::SeqCst) {
+            eprintln!("rn-pad: chord tv_off ignorado (operação da TV já em andamento)");
+            return;
+        }
+        let config = self.config.clone();
+        let busy = self.tv_toggle_busy.clone();
+        thread::spawn(move || {
+            match rn_pad_core::display::turn_off_tv(&config) {
+                Ok(msg) => eprintln!("rn-pad: {msg}"),
+                Err(err) => eprintln!("rn-pad: falha no chord tv_off: {err:#}"),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn on_toggle_tv_chord(&mut self) {
+        if self.tv_toggle_busy.swap(true, Ordering::SeqCst) {
+            eprintln!("rn-pad: chord toggle_tv ignorado (troca de display já em andamento)");
+            return;
+        }
+        let config = self.config.clone();
+        let busy = self.tv_toggle_busy.clone();
+        thread::spawn(move || {
+            match rn_pad_core::display::toggle(&config) {
+                Ok(msg) => eprintln!("rn-pad: {msg}"),
+                Err(err) => eprintln!("rn-pad: falha no chord toggle_tv: {err:#}"),
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn write_osk_state(&self) {
+        let path = default_osk_state_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = serde_json::json!({
+            "visible": self.keyboard.active,
+            "row": self.keyboard.row,
+            "col": self.keyboard.col,
+            "shift": self.keyboard.trigger_shift,
+            "caps": self.keyboard.shift,
+            "symbols": self.keyboard.trigger_symbols,
+        });
+        let _ = std::fs::write(path, payload.to_string());
+    }
+
+    fn spawn_osk(&mut self) {
+        if self.keyboard.osk_child.is_some() {
+            return;
+        }
+        let path = default_osk_config_path();
+        if !path.exists() {
+            eprintln!(
+                "rn-pad: config do teclado virtual não encontrada em {}",
+                path.display()
+            );
+            return;
+        }
+        match ProcessCommand::new("qs")
+            .args(["-p", &path.to_string_lossy()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => self.keyboard.osk_child = Some(child),
+            Err(err) => eprintln!("rn-pad: falha ao abrir teclado virtual (qs): {err}"),
+        }
+    }
+
+    fn enter_keyboard_mode(&mut self) {
+        if self.keyboard.active {
+            return;
+        }
+        self.stop_all_actions();
+        self.active_inputs.clear();
+        self.keyboard.active = true;
+        self.keyboard.row = 0;
+        self.keyboard.col = 0;
+        self.keyboard.shift = false;
+        self.keyboard.trigger_shift = false;
+        self.keyboard.trigger_symbols = false;
+        self.write_osk_state();
+        self.spawn_osk();
+        eprintln!("rn-pad: teclado virtual ABERTO (A seleciona, Y espaço, X backspace, RT enter, LB símbolos, RB caps, LT shift, L3 ou B fecha, d-pad navega)");
+    }
+
+    fn exit_keyboard_mode(&mut self) {
+        if !self.keyboard.active {
+            return;
+        }
+        self.keyboard.active = false;
+        self.write_osk_state();
+        if let Some(mut child) = self.keyboard.osk_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        eprintln!("rn-pad: teclado virtual fechado");
+    }
+
+    fn move_osk(&mut self, dx: i32, dy: i32) {
+        let row_count = OSK_ROWS.len() as i32;
+        if dx != 0 {
+            let len = OSK_ROWS[self.keyboard.row].len() as i32;
+            self.keyboard.col = ((self.keyboard.col as i32 + dx).rem_euclid(len)) as usize;
+        }
+        if dy != 0 {
+            let next_row = (self.keyboard.row as i32 + dy).clamp(0, row_count - 1);
+            self.keyboard.row = next_row as usize;
+            let len = OSK_ROWS[self.keyboard.row].len();
+            if self.keyboard.col >= len {
+                self.keyboard.col = len - 1;
+            }
+        }
+        self.write_osk_state();
+    }
+
+    fn emit_key(&mut self, key: KeyCode, shift: bool) -> Result<()> {
+        if shift {
+            self.output.key_chord(&[KeyCode::KEY_LEFTSHIFT], true)?;
+        }
+        self.output.key_chord(&[key], true)?;
+        self.output.key_chord(&[key], false)?;
+        if shift {
+            self.output.key_chord(&[KeyCode::KEY_LEFTSHIFT], false)?;
+        }
+        Ok(())
+    }
+
+    fn select_osk_key(&mut self) {
+        let token = OSK_ROWS[self.keyboard.row][self.keyboard.col];
+        match token {
+            "Shift" => {
+                self.keyboard.trigger_shift = !self.keyboard.trigger_shift;
+                self.write_osk_state();
+            }
+            "Caps" => {
+                self.keyboard.shift = !self.keyboard.shift;
+                self.write_osk_state();
+            }
+            "Tab" => {
+                let _ = self.emit_key(KeyCode::KEY_TAB, false);
+            }
+            "Space" => {
+                let _ = self.emit_key(KeyCode::KEY_SPACE, false);
+            }
+            "Backspace" => {
+                let _ = self.emit_key(KeyCode::KEY_BACKSPACE, false);
+            }
+            "Enter" => {
+                let _ = self.emit_key(KeyCode::KEY_ENTER, false);
+                self.exit_keyboard_mode();
+            }
+            "Left" => {
+                let _ = self.emit_key(KeyCode::KEY_LEFT, false);
+            }
+            "Right" => {
+                let _ = self.emit_key(KeyCode::KEY_RIGHT, false);
+            }
+            "Up" => {
+                let _ = self.emit_key(KeyCode::KEY_UP, false);
+            }
+            "Down" => {
+                let _ = self.emit_key(KeyCode::KEY_DOWN, false);
+            }
+            "Close" => self.exit_keyboard_mode(),
+            _ => {
+                let Some(ch) = token.chars().next() else {
+                    return;
+                };
+                let emit_ch = if self.keyboard.trigger_symbols || self.keyboard.trigger_shift {
+                    let mapped = symbol_of(ch);
+                    if self.keyboard.trigger_shift && mapped.is_ascii_lowercase() {
+                        mapped.to_ascii_uppercase()
+                    } else {
+                        mapped
+                    }
+                } else if self.keyboard.shift && ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                if let Some((key, needs_shift)) = char_to_key(emit_ch) {
+                    let _ = self.emit_key(key, needs_shift);
+                }
+            }
+        }
+    }
+
+    fn theme_picker_layer_present(&self) -> bool {
+        // omarchy-theme-switcher draws on the omarchy-image-selector layer;
+        // the shell menu route ("theme") uses omarchy-menu. Accept either.
+        match ProcessCommand::new("hyprctl").args(["layers"]).output() {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.contains("namespace: omarchy-image-selector")
+                    || text.contains("namespace: omarchy-menu")
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_theme_picker(&mut self) {
+        self.theme_picker_since = None;
+        self.theme_picker_until = None;
+    }
+
+    fn theme_picker_is_open(&mut self) -> bool {
+        let now = Instant::now();
+        if let (Some(since), Some(until)) = (self.theme_picker_since, self.theme_picker_until) {
+            if now < until {
+                // The switcher takes a moment to put its layer up; trust the
+                // optimistic window briefly, then confirm via hyprctl.
+                if now.duration_since(since) < Duration::from_secs(6) {
+                    return true;
+                }
+                if self.theme_picker_layer_present() {
+                    self.theme_picker_until = Some(now + Duration::from_secs(30));
+                    return true;
+                }
+                self.clear_theme_picker();
+                return false;
+            }
+        }
+        self.theme_picker_layer_present()
+    }
+
+    fn emit_arrow_transition(&mut self, key: KeyCode, now: bool, was: bool) {
+        if now && !was {
+            let _ = self.output.key_chord(&[key], true);
+        } else if !now && was {
+            let _ = self.output.key_chord(&[key], false);
+        }
+    }
+
+    fn picker_confirm_key(&mut self, key: KeyCode, label: &str) {
+        eprintln!("rn-pad: picker de imagens: {label}");
+        let _ = self.output.key_chord(&[key], true);
+        thread::sleep(Duration::from_millis(50));
+        let _ = self.output.key_chord(&[key], false);
+    }
+
+    fn picker_confirm_enter(&mut self) {
+        // The picker ignores Enter until its reveal animation settles
+        // (layoutSettled); retry while its layer stays up.
+        for attempt in 1..=3 {
+            self.picker_confirm_key(KeyCode::KEY_ENTER, "Enter (aplicar)");
+            thread::sleep(Duration::from_millis(600));
+            if !self.theme_picker_layer_present() {
+                self.clear_theme_picker();
+                return;
+            }
+            eprintln!("rn-pad: picker ainda aberto apos Enter (tentativa {attempt}/3)");
+        }
+    }
+
+    fn open_wallpaper_picker(&mut self) {
+        let now = Instant::now();
+        self.theme_picker_since = Some(now);
+        self.theme_picker_until = Some(now + Duration::from_secs(45));
+        eprintln!("rn-pad: abrindo picker de wallpapers do Omarchy");
+        // Summon via the shell IPC with source=backgrounds so the picker
+        // runs in backgroundMode and Enter applies directly (the standalone
+        // bg-switcher script opens a generic selector whose Enter only
+        // writes a selection file nobody consumes).
+        if let Err(err) = spawn_detached(&[
+            "omarchy-shell".to_string(),
+            "shell".to_string(),
+            "summon".to_string(),
+            "omarchy.image-picker".to_string(),
+            "{\"source\":\"backgrounds\"}".to_string(),
+        ]) {
+            eprintln!("rn-pad: falha ao abrir picker de wallpapers: {err:#}");
+        }
+    }
+
+    fn open_theme_picker(&mut self) {
+        let now = Instant::now();
+        self.theme_picker_since = Some(now);
+        self.theme_picker_until = Some(now + Duration::from_secs(45));
+        eprintln!("rn-pad: abrindo picker de temas do Omarchy");
+        // Same for themes: source=themes puts the picker in themeMode, so
+        // Enter runs omarchy-theme-set itself. The standalone switcher
+        // script opens a generic selector whose Enter applies nothing.
+        if let Err(err) = spawn_detached(&[
+            "omarchy-shell".to_string(),
+            "shell".to_string(),
+            "summon".to_string(),
+            "omarchy.image-picker".to_string(),
+            "{\"source\":\"themes\"}".to_string(),
+        ]) {
+            eprintln!("rn-pad: falha ao abrir picker de temas: {err:#}");
+        }
+    }
+
+    fn cycle_workspace(&mut self, delta: i64) {
+        let output = match ProcessCommand::new("hyprctl")
+            .args(["-j", "activeworkspace"])
+            .output()
+        {
+            Ok(output) if output.status.success() => output,
+            _ => return,
+        };
+        let value: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let Some(id) = value.get("id").and_then(|v| v.as_i64()) else {
+            return;
+        };
+        let target = workspace_target(id, delta, self.workspace_count.max(1) as i64);
+        eprintln!("rn-pad: workspace {id} -> {target}");
+        let _ = ProcessCommand::new("hyprctl")
+            .args([
+                "dispatch",
+                &format!("hl.dsp.focus({{ workspace = \"{target}\" }})"),
+            ])
+            .output();
+    }
+
+    fn handle_raw(&mut self, raw: RawEvent) {
+        match raw.event_type {
+            t if t == EventType::KEY.0 => {
+                let pressed = raw.value != 0;
+                if self.keyboard.active {
+                    // Steam-style shortcuts while the OSK is open.
+                    match raw.code {
+                        304 => {
+                            if pressed {
+                                self.select_osk_key()
+                            }
+                        } // A: select
+                        305 => {
+                            if pressed {
+                                self.exit_keyboard_mode()
+                            }
+                        } // B: close
+                        307 => {
+                            if pressed {
+                                let _ = self.emit_key(KeyCode::KEY_BACKSPACE, false);
+                            }
+                        } // X: backspace
+                        308 => {
+                            if pressed {
+                                let _ = self.emit_key(KeyCode::KEY_SPACE, false);
+                            }
+                        } // Y: space
+                        310 => {
+                            // LB held: symbol layer (replaces the old RT hold).
+                            if self.keyboard.trigger_symbols != pressed {
+                                self.keyboard.trigger_symbols = pressed;
+                                self.write_osk_state();
+                            }
+                        }
+                        311 => {
+                            if pressed {
+                                // RB: caps lock toggle.
+                                self.keyboard.shift = !self.keyboard.shift;
+                                self.write_osk_state();
+                            }
+                        }
+                        317 => {
+                            if pressed {
+                                self.exit_keyboard_mode()
+                            }
+                        } // L3 toggles the keyboard off
+                        318 => {
+                            // R3: middle mouse button, also while the OSK is open.
+                            let _ = self.output.mouse_button(KeyCode::BTN_MIDDLE, pressed);
+                        }
+                        315 => {
+                            if pressed {
+                                // Start: Enter / confirm and close.
+                                let _ = self.emit_key(KeyCode::KEY_ENTER, false);
+                                self.exit_keyboard_mode();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if pressed
+                    && matches!(raw.code, 304 | 305 | 313 | 315)
+                    && self.theme_picker_is_open()
+                {
+                    // Picker open: A/Start/RT confirm (Enter), B cancels (Esc).
+                    // Mouse clicks do not select rows in the image picker.
+                    if raw.code == 305 {
+                        self.picker_confirm_key(KeyCode::KEY_ESC, "Esc (fechar)");
+                        self.clear_theme_picker();
+                    } else {
+                        self.picker_confirm_enter();
+                    }
+                    return;
+                }
+                if self.dinput {
+                    // DInput also exposes the triggers as BTN_TL2/BTN_TR2.
+                    match raw.code {
+                        312 => {
+                            self.set_input_state(BTN_LT, pressed);
+                            return;
+                        }
+                        313 => {
+                            self.set_input_state(BTN_RT, pressed);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                self.set_input_state(raw.code, pressed);
+            }
+            t if t == EventType::ABSOLUTE.0 => {
+                let previous = self.axes.insert(raw.code, raw.value);
+                if self.keyboard.active {
+                    match raw.code {
+                        AXIS_HAT0X => {
+                            if previous != Some(raw.value) {
+                                if raw.value < 0 {
+                                    self.move_osk(-1, 0);
+                                } else if raw.value > 0 {
+                                    self.move_osk(1, 0);
+                                }
+                            }
+                        }
+                        AXIS_HAT0Y => {
+                            if previous != Some(raw.value) {
+                                if raw.value < 0 {
+                                    self.move_osk(0, -1);
+                                } else if raw.value > 0 {
+                                    self.move_osk(0, 1);
+                                }
+                            }
+                        }
+                        AXIS_BRAKE => {
+                            let held = raw.value >= self.trigger_threshold;
+                            if self.keyboard.trigger_shift != held {
+                                self.keyboard.trigger_shift = held;
+                                self.write_osk_state();
+                            }
+                        }
+                        AXIS_GAS => {
+                            // RT: Enter / confirm and close (edge-triggered;
+                            // the symbol layer moved to LB hold).
+                            let held = raw.value >= self.trigger_threshold;
+                            let was_held = previous
+                                .map(|p| p >= self.trigger_threshold)
+                                .unwrap_or(false);
+                            if held && !was_held {
+                                let _ = self.emit_key(KeyCode::KEY_ENTER, false);
+                                self.exit_keyboard_mode();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match raw.code {
+                    AXIS_HAT0X => {
+                        let picker_open = self.theme_picker_is_open();
+                        if picker_open {
+                            self.emit_arrow_transition(
+                                KeyCode::KEY_LEFT,
+                                raw.value < 0,
+                                previous.map(|p| p < 0).unwrap_or(false),
+                            );
+                            self.emit_arrow_transition(
+                                KeyCode::KEY_RIGHT,
+                                raw.value > 0,
+                                previous.map(|p| p > 0).unwrap_or(false),
+                            );
+                        } else if self.active_inputs.contains(&319)
+                            && ((raw.value < 0 && !previous.map(|p| p < 0).unwrap_or(false))
+                                || (raw.value > 0 && !previous.map(|p| p > 0).unwrap_or(false)))
+                        {
+                            // M1 held + D-pad left/right: wallpaper picker.
+                            self.open_wallpaper_picker();
+                        } else {
+                            self.set_input_state(BTN_DPAD_LEFT, raw.value < 0);
+                            self.set_input_state(BTN_DPAD_RIGHT, raw.value > 0);
+                        }
+                    }
+                    AXIS_HAT0Y => {
+                        let picker_open = self.theme_picker_is_open();
+                        if picker_open {
+                            self.emit_arrow_transition(
+                                KeyCode::KEY_UP,
+                                raw.value < 0,
+                                previous.map(|p| p < 0).unwrap_or(false),
+                            );
+                            self.emit_arrow_transition(
+                                KeyCode::KEY_DOWN,
+                                raw.value > 0,
+                                previous.map(|p| p > 0).unwrap_or(false),
+                            );
+                        } else {
+                            self.set_input_state(BTN_DPAD_UP, raw.value < 0);
+                            self.set_input_state(BTN_DPAD_DOWN, raw.value > 0);
+                        }
+                    }
+                    AXIS_Z if !self.dinput => {
+                        self.set_input_state(BTN_LT, raw.value >= self.trigger_threshold)
+                    }
+                    AXIS_RZ if !self.dinput => {
+                        self.set_input_state(BTN_RT, raw.value >= self.trigger_threshold)
+                    }
+                    AXIS_BRAKE if self.dinput => {
+                        self.set_input_state(BTN_LT, raw.value >= self.trigger_threshold)
+                    }
+                    AXIS_GAS if self.dinput => {
+                        let held = raw.value >= self.trigger_threshold;
+                        let was_held = previous
+                            .map(|p| p >= self.trigger_threshold)
+                            .unwrap_or(false);
+                        if held && !was_held && self.theme_picker_is_open() {
+                            self.picker_confirm_enter();
+                        } else {
+                            self.set_input_state(BTN_RT, held);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f64().min(0.05);
+        self.last_tick = now;
+
+        let due_actions: Vec<u16> = self
+            .pending_chord_actions
+            .iter()
+            .filter_map(|(code, deadline)| (now >= *deadline).then_some(*code))
+            .collect();
+        for code in due_actions {
+            self.pending_chord_actions.remove(&code);
+            if self.active_inputs.contains(&code) && self.desktop_enabled() {
+                if let Some(action) = self.actions.input_actions.get(&code).cloned() {
+                    self.execute_input_action(code, action);
+                }
+            }
+        }
+
+        if self.keyboard.active {
+            return;
+        }
+
+        // Repeat active key/scroll actions.
+        let repeating: Vec<u16> = self
+            .active_actions
+            .iter()
+            .filter_map(|(code, active)| {
+                active
+                    .next_repeat
+                    .filter(|next| now >= *next)
+                    .map(|_| *code)
+            })
+            .collect();
+        for code in repeating {
+            let Some(active) = self.active_actions.get_mut(&code) else {
+                continue;
+            };
+            let interval = match &active.action {
+                CompiledAction::Key { repeat, .. } | CompiledAction::Scroll { repeat, .. } => {
+                    *repeat
+                }
+                _ => None,
+            };
+            if let Some(interval) = interval {
+                active.next_repeat = Some(now + interval);
+                match &active.action {
+                    CompiledAction::Key { keys, .. } => {
+                        let _ = self.output.key_chord(keys, false);
+                        let _ = self.output.key_chord(keys, true);
+                    }
+                    CompiledAction::Scroll { up, .. } => {
+                        let _ = self.output.mouse_wheel(*up);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !self.desktop_enabled() {
+            return;
+        }
+
+        // Left stick as directions (scroll / arrows / custom actions).
+        if let Some(deadzone) = self.actions.left_deadzone {
+            let x = self.axis_norm(AXIS_X);
+            let y = self.axis_norm(AXIS_Y);
+            self.set_input_state(STICK_LEFT_UP, y < -deadzone);
+            self.set_input_state(STICK_LEFT_DOWN, y > deadzone);
+            self.set_input_state(STICK_LEFT_LEFT, x < -deadzone);
+            self.set_input_state(STICK_LEFT_RIGHT, x > deadzone);
+        }
+
+        // Right stick as relative mouse.
+        if let Some(mouse) = self.actions.right_mouse {
+            let (axis_x, axis_y) = if self.dinput {
+                (AXIS_Z, AXIS_RZ)
+            } else {
+                (AXIS_RX, AXIS_RY)
+            };
+            let x = self.axis_norm(axis_x) as f64;
+            let y = self.axis_norm(axis_y) as f64;
+            let (dx, dy) = mouse_step(x, y, mouse, dt);
+            self.mouse_accum.0 += dx;
+            self.mouse_accum.1 += dy;
+            let ix = self.mouse_accum.0.trunc() as i32;
+            let iy = self.mouse_accum.1.trunc() as i32;
+            if ix != 0 || iy != 0 {
+                self.mouse_accum.0 -= ix as f64;
+                self.mouse_accum.1 -= iy as f64;
+                let _ = self.output.mouse_move(ix, iy);
+            }
+        }
+    }
+
+    fn axis_norm(&self, axis: u16) -> f32 {
+        if self.dinput {
+            // DInput HID reports axes in 0..255 centered at 127.
+            let value = self.axes.get(&axis).copied().unwrap_or(127) as f32;
+            ((value - 127.5) / 127.5).clamp(-1.0, 1.0)
+        } else {
+            let value = self.axes.get(&axis).copied().unwrap_or(0) as f32;
+            (value / 32767.0).clamp(-1.0, 1.0)
+        }
+    }
+}
+
+fn hidraw_keepalive_thread() {
+    use std::io::Read;
+    let mut known: HashSet<PathBuf> = HashSet::new();
+    loop {
+        if let Ok(entries) = std::fs::read_dir("/dev/input/by-id") {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.contains("Flydigi") && name.contains("hidraw") {
+                    let path = entry.path();
+                    let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if known.insert(key) {
+                        let path = path.clone();
+                        thread::spawn(move || {
+                            let mut buf = [0u8; 64];
+                            loop {
+                                if let Ok(mut file) = std::fs::File::open(&path) {
+                                    loop {
+                                        match file.read(&mut buf) {
+                                            Ok(0) => break,
+                                            Ok(_) => {}
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                                thread::sleep(Duration::from_millis(500));
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(1000));
+    }
+}
+
+fn run_daemon(config: Config) -> Result<()> {
+    let actions = compile_actions(&config)?;
+    let chords = compile_chords(&config);
+    let output = VirtualOutput::new(&actions.keyboard_keys)?;
+    let mut runtime = Runtime::new(&config, output, actions, chords);
+
+    let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
+    thread::spawn(hidraw_keepalive_thread);
+    {
+        let tx = tx.clone();
+        let name_contains = config.controller.name_contains.clone();
+        thread::spawn(move || controller_thread(tx, name_contains));
+    }
+
+    eprintln!(
+        "rn-pad: daemon iniciado; procurando controle contendo `{}`; config TV={}",
+        config.controller.name_contains,
+        config
+            .tv
+            .as_ref()
+            .map(|tv| tv.ip.as_str())
+            .unwrap_or("não configurada")
+    );
+
+    const TICK_INTERVAL: Duration = Duration::from_millis(4);
+    let mut next_tick = Instant::now() + TICK_INTERVAL;
+    loop {
+        let now = Instant::now();
+        let timeout = next_tick.saturating_duration_since(now);
+        match rx.recv_timeout(timeout) {
+            Ok(Msg::Event(raw)) => runtime.handle_raw(raw),
+            Ok(Msg::ControllerConnected(name)) => {
+                eprintln!("rn-pad: controle conectado: {name}");
+            }
+            Ok(Msg::ControllerLost(reason)) => {
+                runtime.stop_all_actions();
+                runtime.active_inputs.clear();
+                eprintln!("rn-pad: controle desconectado/erro: {reason}");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("threads do daemon terminaram inesperadamente");
+            }
+        }
+        let now = Instant::now();
+        if now >= next_tick {
+            runtime.tick();
+            next_tick = now + TICK_INTERVAL;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osk_rows_match_steam_layout_shape() {
+        assert_eq!(OSK_ROWS.len(), 5);
+        let lens: Vec<usize> = OSK_ROWS.iter().map(|r| r.len()).collect();
+        assert_eq!(lens, vec![14, 14, 13, 12, 6]);
+        assert_eq!(OSK_ROWS[0][13], "Backspace");
+        assert_eq!(OSK_ROWS[1][0], "Tab");
+        assert_eq!(OSK_ROWS[2][0], "Caps");
+        assert_eq!(OSK_ROWS[2][12], "Enter");
+        assert_eq!(OSK_ROWS[3][0], "Shift");
+        assert_eq!(OSK_ROWS[4][0], "Space");
+    }
+
+    #[test]
+    fn osk_chars_map_to_keys() {
+        for row in OSK_ROWS {
+            for token in *row {
+                if token.chars().count() == 1 {
+                    let ch = token.chars().next().unwrap();
+                    assert!(char_to_key(ch).is_some(), "missing mapping for {ch:?}");
+                    assert!(
+                        char_to_key(symbol_of(ch)).is_some(),
+                        "missing symbol mapping for {ch:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(char_to_key('!'), Some((KeyCode::KEY_1, true)));
+        assert_eq!(char_to_key('['), Some((KeyCode::KEY_LEFTBRACE, false)));
+        assert_eq!(char_to_key('?'), Some((KeyCode::KEY_SLASH, true)));
+        assert_eq!(char_to_key('A'), Some((KeyCode::KEY_A, true)));
+        assert_eq!(symbol_of('1'), '!');
+        assert_eq!(symbol_of('['), '{');
+        assert_eq!(symbol_of('/'), '?');
+        assert_eq!(symbol_of('q'), 'q');
+    }
+
+    #[test]
+    fn mouse_responds_just_above_deadzone() {
+        let mouse = RightMouse {
+            deadzone: 0.06,
+            sensitivity: 1300.0,
+            exponent: 1.5,
+        };
+        let (dx, _) = mouse_step(0.10, 0.0, mouse, 1.0 / 250.0);
+        assert!(dx > 0.0, "0.10 deflection should move, got {dx}");
+        let (dx_mid, _) = mouse_step(0.50, 0.0, mouse, 1.0 / 250.0);
+        assert!(dx_mid > dx, "half deflection should be faster");
+        let (dx_center, _) = mouse_step(0.03, 0.0, mouse, 1.0 / 250.0);
+        assert_eq!(dx_center, 0.0, "inside deadzone should not move");
+        let (dx_max, _) = mouse_step(1.0, 0.0, mouse, 1.0 / 250.0);
+        assert!((dx_max - 1300.0 / 250.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn workspace_cycles_first_five_slots_and_wraps() {
+        assert_eq!(workspace_target(1, 1, 5), 2);
+        assert_eq!(workspace_target(5, 1, 5), 1);
+        assert_eq!(workspace_target(1, -1, 5), 5);
+        assert_eq!(workspace_target(11, -1, 5), 15);
+        assert_eq!(workspace_target(15, 1, 5), 11);
+        // Omarchy monitor blocks stay 10 workspaces wide; 6..10 are outside
+        // the first-five cycle, so next wraps back into slot 1.
+        assert_eq!(workspace_target(6, 1, 5), 1);
+    }
+}

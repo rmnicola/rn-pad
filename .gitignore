@@ -1,0 +1,9 @@
+target/
+__pycache__/
+*.py[cod]
+*.log
+config.json
+button-capture.json
+osk-state.json
+rn-pad-linux-x86_64
+rn-pad-linux-x86_64.sha256
