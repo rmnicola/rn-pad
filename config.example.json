@@ -81,24 +81,18 @@
         "type": "workspace_next"
       },
       "dpad_left": {
-        "type": "exec",
-        "command": [
-          "omarchy-shell",
-          "shell",
-          "summon",
-          "omarchy.image-picker",
-          "{\"source\":\"themes\"}"
-        ]
+        "type": "key",
+        "keys": [
+          "left"
+        ],
+        "repeat_ms": 35
       },
       "dpad_right": {
-        "type": "exec",
-        "command": [
-          "omarchy-shell",
-          "shell",
-          "summon",
-          "omarchy.image-picker",
-          "{\"source\":\"themes\"}"
-        ]
+        "type": "key",
+        "keys": [
+          "right"
+        ],
+        "repeat_ms": 35
       },
       "c": {
         "type": "key",
@@ -187,9 +181,35 @@
           "off"
         ]
       },
-      "wallpaper_picker_left": {
+      "theme_picker_left": {
         "buttons": [
           319,
+          772
+        ],
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"themes\"}"
+        ]
+      },
+      "theme_picker_right": {
+        "buttons": [
+          319,
+          773
+        ],
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"themes\"}"
+        ]
+      },
+      "wallpaper_picker_left": {
+        "buttons": [
+          705,
           772
         ],
         "command": [
@@ -202,7 +222,7 @@
       },
       "wallpaper_picker_right": {
         "buttons": [
-          319,
+          705,
           773
         ],
         "command": [
