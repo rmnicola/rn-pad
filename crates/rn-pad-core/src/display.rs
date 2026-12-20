@@ -337,7 +337,7 @@ fn ensure_output_active(output: &str, label: &str) -> Result<()> {
 fn enable_tv_output(output: &str, scale: f32) -> Result<()> {
     validate_output_name(output)?;
     let expr = format!(
-        "hl.monitor({{ output = \"{output}\", disabled = false, mode = \"preferred\", position = \"auto\", scale = {scale}, bitdepth = 10, cm = \"srgb\" }})"
+        "hl.monitor({{ output = \"{output}\", disabled = false, mode = \"3840x2160@120\", position = \"auto\", scale = {scale}, bitdepth = 10, cm = \"srgb\" }})"
     );
     hyprctl(&["eval", &expr]).map(|_| ())?;
     if !wait_output_state(output, true, Duration::from_secs(8))? {

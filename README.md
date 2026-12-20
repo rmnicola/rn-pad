@@ -128,7 +128,7 @@ Mapeamento desktop atual:
 - `Home` = abre Steam em Big Picture Mode via `rn-pad-steam` (`scripts/rn-pad-steam`,
   symlink em `~/.local/bin/rn-pad-steam`): consulta o monitor ativo no Hyprland e
   passa a resolução/refresh nativos ao gamescope (`-W/-H/-r`), então no monitor
-  usa 2560x1440@240 e na TV 4096x2160@120 (HDR dentro do gamescope só na TV,
+  usa 2560x1440@240 e na TV 3840x2160@120 (HDR dentro do gamescope só na TV,
   `--hdr-enabled` — caminho 10-bit do gamescope — e VRR via `--adaptive-sync`
   nos dois casos; no monitor o gamescope roda SDR sobre o desktop; o desktop
   é SDR 10-bit nos dois monitores
