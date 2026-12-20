@@ -81,10 +81,24 @@
         "type": "workspace_next"
       },
       "dpad_left": {
-        "type": "theme_picker"
+        "type": "exec",
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"themes\"}"
+        ]
       },
       "dpad_right": {
-        "type": "theme_picker"
+        "type": "exec",
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"themes\"}"
+        ]
       },
       "c": {
         "type": "key",
@@ -148,28 +162,57 @@
     "workspace_count": 5
   },
   "chords": {
-    "toggle_tv": [
-      705,
-      318
-    ],
     "toggle_game": [
       319,
       318
     ],
-    "tv_off": [
-      704,
-      317
-    ]
-  },
-  "tv": {
-    "ip": "LGwebOSTV.local",
-    "mac": "00:11:22:33:44:55",
-    "broadcast": "255.255.255.255",
-    "port": 3000
-  },
-  "display": {
-    "monitor_output": "DP-1",
-    "tv_output": "HDMI-A-1",
-    "tv_scale": 2.0
+    "exec": {
+      "tv_switch": {
+        "buttons": [
+          705,
+          318
+        ],
+        "command": [
+          "rn-pad-tv",
+          "toggle"
+        ]
+      },
+      "tv_off": {
+        "buttons": [
+          704,
+          317
+        ],
+        "command": [
+          "rn-pad-tv",
+          "off"
+        ]
+      },
+      "wallpaper_picker_left": {
+        "buttons": [
+          319,
+          772
+        ],
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"backgrounds\"}"
+        ]
+      },
+      "wallpaper_picker_right": {
+        "buttons": [
+          319,
+          773
+        ],
+        "command": [
+          "omarchy-shell",
+          "shell",
+          "summon",
+          "omarchy.image-picker",
+          "{\"source\":\"backgrounds\"}"
+        ]
+      }
+    }
   }
 }

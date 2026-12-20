@@ -1,8 +1,8 @@
 # RN-pad
 
-Daemon Rust para comandar o desktop com o controle (evdev -> uinput) e
-controlar a TV LG WebOS pela rede. A UI fica para depois (GPUI, separada do
-daemon).
+Daemon Rust para comandar o desktop com o controle (evdev -> uinput).
+TV/display ficam fora dele (ver `rn-pad-tv` nos Dotfiles). A UI fica para
+depois (GPUI, separada do daemon).
 
 ## Estado atual
 
@@ -16,24 +16,16 @@ daemon).
   - **Sem detecção automática de jogo/app.** O modo jogo é manual, ligado e
     desligado pelo chord `chords.toggle_game` (`M1 + R3`). Enquanto o modo
     jogo está ativo, todos os atalhos/controles de desktop ficam desligados; o
-    mesmo chord religa. Os chords `toggle_tv` e `tv_off` são ignorados no modo jogo.
-  - `chords.tv_off` (`M2 + L3`) só desliga a TV: se estiver ligada manda SSAP
-    `turnOff`; se já estiver desligada apenas informa (não manda Wake-on-LAN e
-    não troca o display).
-  - `chords.toggle_tv` (`M3 + R3`) é o botão inteligente de display: se a TV
-    estiver disponível, alterna instantaneamente monitor-only / TV-only; se a
-    TV não estiver disponível (porta SSAP sem resposta ou saída HDMI ausente),
-    manda Wake-on-LAN, espera 10s e então troca. A troca move todas as
-    workspaces da saída ativa para a outra mantendo o mesmo slot (1→11, 2→12,
-    ... na ida; 11→1, 12→2, ... na volta) e desativa a saída antiga, então o
-    monitor fica sem as workspaces quando a TV está ativa. Ao voltar para o
-    monitor a TV fica ligada (em standby), sem `turnOff`; se o monitor não
-    estiver disponível, não faz nada e mostra erro.
-- `rn-pad tv pair|on|off`: pareamento SSAP (client-key em
-  `~/.local/state/rn-pad/lg-tv-client-key`), Wake-on-LAN e `turnOff`.
-- `rn-pad display monitor|tv|toggle`: mesma troca de saída do chord, útil para
-  testar pela linha de comando.
-- `rn-pad check`: valida config, mostra chords, controle, uinput e TV.
+    mesmo chord religa. Chords `exec` também são ignorados no modo jogo.
+  - Chords `exec` nomeados (`chords.exec` no config: botões simultâneos ->
+    comando externo via `setsid`). Ex.: `tv_switch`/`tv_off` disparam o script
+    `rn-pad-tv` (Dotfiles), que faz troca de display e energia da TV; o daemon
+    não conhece TV, modos ou resolução.
+- TV/display: script externo `rn-pad-tv` (Dotfiles `config/local/bin/`),
+  acionado pelos chords `exec` e usável na linha de comando
+  (`toggle|tv|monitor|on|off|power|pair`). Modos/scale/bitdepth são do
+  Hyprland (`monitors.lua` + painel do Omarchy), nunca deste daemon.
+- `rn-pad check`: valida config, mostra chords, controle e uinput.
 - Serviço systemd do usuário (`systemd/rn-pad.service`, `Restart=on-failure`):
   inicia com a sessão gráfica, religa sozinho se cair e grava em
   `~/.local/state/rn-pad/daemon.log`. Instalar/ativar:
@@ -77,26 +69,25 @@ mkdir -p ~/.config/rn-pad
 cp config.example.json ~/.config/rn-pad/config.json
 ```
 
-TV:
+TV/display (externo, Dotfiles):
 
 ```bash
-./target/debug/rn-pad tv pair   # aceite o prompt na TV
-./target/debug/rn-pad tv on     # Wake-on-LAN
-./target/debug/rn-pad tv off    # SSAP turnOff
-./target/debug/rn-pad display monitor
-./target/debug/rn-pad display tv
-./target/debug/rn-pad display toggle  # botão inteligente (WOL + espera 10s se TV off)
+rn-pad-tv pair     # aceite o prompt na TV (client-key guardada em ~/.local/state/rn-pad/)
+rn-pad-tv on       # Wake-on-LAN
+rn-pad-tv off      # SSAP turnOff
+rn-pad-tv monitor  # volta ao monitor (TV continua ligada)
+rn-pad-tv tv       # troca para a TV (exige TV ligada)
+rn-pad-tv toggle   # botao inteligente (WOL + espera 10s se TV off)
 ```
 
-O `display` usa `display.monitor_output` / `display.tv_output` (auto-detecta
-pela descrição `LG TV` se omitidos) e `display.tv_scale` (padrão 2.0). A troca
-é instantânea e migra as workspaces preservando o slot; o campo `tv.ip` aceita hostname ou IP (padrão atual:
-`LGwebOSTV.local`, resolvido por mDNS/Avahi).
+Config em `~/.config/rn-pad-tv/config.json` (`host`, `mac`, `broadcast`,
+`port`, `bitdepth`/`cm` opcionais). Resolução, scale e refresh vêm da
+config nominal do Hyprland para cada monitor; o script só habilita/desabilita
+saídas e migra as workspaces preservando o slot.
 
 ## Estrutura
 
-- `crates/rn-pad-core`: tipos do config JSON, mapeamento de botões/teclas,
-  WebOS SSAP, Wake-on-LAN e troca de display.
+- `crates/rn-pad-core`: tipos do config JSON e mapeamento de botões/teclas.
 - `crates/rn-pad-daemon`: binário `rn-pad`.
 - `osk/shell.qml`: teclado virtual Quickshell (cópia ativa em
   `~/.config/rn-pad/osk/shell.qml`).
@@ -158,11 +149,11 @@ Mapeamento desktop atual:
 Chords (pensados para uma mão, lado direito):
 - `toggle_game` = `M1 + R3` = `[319, 318]`: liga/desliga modo jogo (desliga
   todos os atalhos de desktop enquanto ativo).
-- `toggle_tv` = `M3 + R3` = `[705, 318]`: botão inteligente monitor-only /
-  TV-only; se a TV não estiver disponível manda Wake-on-LAN, espera 10s e
-  troca. Ao voltar para o monitor a TV continua ligada (ignorado no modo jogo).
-- `tv_off` = `M2 + L3` = `[704, 317]`: só desliga a TV via SSAP `turnOff`
-  (se já estiver desligada, não faz nada; ignorado no modo jogo).
+- Chords `exec` (genéricos, `chords.exec` no config; ignorados no modo
+  jogo): `tv_switch` = `M3 + R3` = `[705, 318]` -> `rn-pad-tv toggle`;
+  `tv_off` = `M2 + L3` = `[704, 317]` -> `rn-pad-tv off`;
+  `wallpaper_picker_left/right` = `M1` + d-pad = `[319, 772]`/`[319, 773]`
+  -> summon do picker de wallpapers.
 - Com o teclado virtual aberto (estilo Steam): `A` seleciona; `Y` = espaço;
   `X` = backspace; `RT` = Enter (e fecha); `LB` segurado = camada de símbolos;
   `RB` = caps lock; `LT` segurado ou tecla `Shift` = maiúsculas/símbolos;

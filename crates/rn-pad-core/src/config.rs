@@ -13,20 +13,6 @@ pub struct Config {
     pub desktop: DesktopConfig,
     #[serde(default)]
     pub chords: ChordsConfig,
-    #[serde(default)]
-    pub tv: Option<TvConfig>,
-    #[serde(default)]
-    pub display: DisplayConfig,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DisplayConfig {
-    #[serde(default)]
-    pub monitor_output: Option<String>,
-    #[serde(default)]
-    pub tv_output: Option<String>,
-    #[serde(default)]
-    pub tv_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,7 +145,6 @@ pub enum Action {
     WorkspacePrev,
     WorkspaceNext,
     Keyboard,
-    ThemePicker,
     Exec {
         command: Vec<String>,
     },
@@ -195,26 +180,15 @@ pub struct ChordsConfig {
     #[serde(default)]
     pub toggle_game: Vec<ButtonSpec>,
     #[serde(default)]
-    pub toggle_tv: Vec<ButtonSpec>,
-    #[serde(default)]
-    pub tv_off: Vec<ButtonSpec>,
+    pub exec: std::collections::BTreeMap<String, ExecChord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TvConfig {
-    pub ip: String,
-    pub mac: String,
-    #[serde(default = "default_broadcast")]
-    pub broadcast: String,
-    #[serde(default = "default_tv_port")]
-    pub port: u16,
-}
-
-fn default_broadcast() -> String {
-    "255.255.255.255".to_string()
-}
-fn default_tv_port() -> u16 {
-    3000
+pub struct ExecChord {
+    #[serde(default)]
+    pub buttons: Vec<ButtonSpec>,
+    #[serde(default)]
+    pub command: Vec<String>,
 }
 
 impl Config {
@@ -259,10 +233,6 @@ pub fn home_dir() -> PathBuf {
 
 pub fn default_config_path() -> PathBuf {
     config_home().join("rn-pad").join("config.json")
-}
-
-pub fn default_tv_client_key_path() -> PathBuf {
-    state_home().join("rn-pad").join("lg-tv-client-key")
 }
 
 pub fn default_osk_config_path() -> PathBuf {
