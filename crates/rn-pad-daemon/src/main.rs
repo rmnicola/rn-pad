@@ -760,8 +760,6 @@ struct Runtime {
     last_tick: Instant,
     dinput: bool,
     workspace_count: usize,
-    picker_since: Option<Instant>,
-    picker_until: Option<Instant>,
     keyboard: KeyboardState,
     config: Config,
 }
@@ -801,8 +799,6 @@ impl Runtime {
             last_tick: Instant::now(),
             dinput: config.controller.is_dinput(),
             workspace_count: config.desktop.workspace_count.max(1),
-            picker_since: None,
-            picker_until: None,
             keyboard: KeyboardState::default(),
             config: config.clone(),
         }
@@ -1165,73 +1161,6 @@ impl Runtime {
         self.rt_axis_down = false;
     }
 
-    fn picker_layer_present(&self) -> bool {
-        // Image pickers draw on the omarchy-image-selector layer (standalone
-        // selector and shell menu routes alike). Accept omarchy-menu too.
-        match ProcessCommand::new("hyprctl").args(["layers"]).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains("namespace: omarchy-image-selector")
-                    || text.contains("namespace: omarchy-menu")
-            }
-            _ => false,
-        }
-    }
-
-    fn clear_picker(&mut self) {
-        self.picker_since = None;
-        self.picker_until = None;
-    }
-
-    fn picker_is_open(&mut self) -> bool {
-        let now = Instant::now();
-        if let (Some(since), Some(until)) = (self.picker_since, self.picker_until) {
-            if now < until {
-                // The switcher takes a moment to put its layer up; trust the
-                // optimistic window briefly, then confirm via hyprctl.
-                if now.duration_since(since) < Duration::from_secs(6) {
-                    return true;
-                }
-                if self.picker_layer_present() {
-                    self.picker_until = Some(now + Duration::from_secs(30));
-                    return true;
-                }
-                self.clear_picker();
-                return false;
-            }
-        }
-        self.picker_layer_present()
-    }
-
-    fn emit_arrow_transition(&mut self, key: KeyCode, now: bool, was: bool) {
-        if now && !was {
-            let _ = self.output.key_chord(&[key], true);
-        } else if !now && was {
-            let _ = self.output.key_chord(&[key], false);
-        }
-    }
-
-    fn picker_confirm_key(&mut self, key: KeyCode, label: &str) {
-        eprintln!("rn-pad: picker de imagens: {label}");
-        let _ = self.output.key_chord(&[key], true);
-        thread::sleep(Duration::from_millis(50));
-        let _ = self.output.key_chord(&[key], false);
-    }
-
-    fn picker_confirm_enter(&mut self) {
-        // The picker ignores Enter until its reveal animation settles
-        // (layoutSettled); retry while its layer stays up.
-        for attempt in 1..=3 {
-            self.picker_confirm_key(KeyCode::KEY_ENTER, "Enter (aplicar)");
-            thread::sleep(Duration::from_millis(600));
-            if !self.picker_layer_present() {
-                self.clear_picker();
-                return;
-            }
-            eprintln!("rn-pad: picker ainda aberto apos Enter (tentativa {attempt}/3)");
-        }
-    }
-
     fn cycle_workspace(&mut self, delta: i64) {
         let output = match ProcessCommand::new("hyprctl")
             .args(["-j", "activeworkspace"])
@@ -1325,18 +1254,6 @@ impl Runtime {
                     }
                     return;
                 }
-                if pressed && matches!(raw.code, 304 | 305 | 313 | 315) && self.picker_is_open() {
-                    // Picker open: A/Start/RT confirm (Enter), B cancels (Esc).
-                    // Mouse clicks do not select rows in the image picker.
-                    if raw.code == 305 {
-                        self.picker_confirm_key(KeyCode::KEY_ESC, "Esc (fechar)");
-                        self.clear_picker();
-                    } else {
-                        self.picker_confirm_enter();
-                        self.arm_rt_suppression();
-                    }
-                    return;
-                }
                 if self.dinput {
                     // DInput also exposes the triggers as BTN_TL2/BTN_TR2.
                     match raw.code {
@@ -1401,40 +1318,12 @@ impl Runtime {
                 }
                 match raw.code {
                     AXIS_HAT0X => {
-                        let picker_open = self.picker_is_open();
-                        if picker_open {
-                            self.emit_arrow_transition(
-                                KeyCode::KEY_LEFT,
-                                raw.value < 0,
-                                previous.map(|p| p < 0).unwrap_or(false),
-                            );
-                            self.emit_arrow_transition(
-                                KeyCode::KEY_RIGHT,
-                                raw.value > 0,
-                                previous.map(|p| p > 0).unwrap_or(false),
-                            );
-                        } else {
-                            self.set_input_state(BTN_DPAD_LEFT, raw.value < 0);
-                            self.set_input_state(BTN_DPAD_RIGHT, raw.value > 0);
-                        }
+                        self.set_input_state(BTN_DPAD_LEFT, raw.value < 0);
+                        self.set_input_state(BTN_DPAD_RIGHT, raw.value > 0);
                     }
                     AXIS_HAT0Y => {
-                        let picker_open = self.picker_is_open();
-                        if picker_open {
-                            self.emit_arrow_transition(
-                                KeyCode::KEY_UP,
-                                raw.value < 0,
-                                previous.map(|p| p < 0).unwrap_or(false),
-                            );
-                            self.emit_arrow_transition(
-                                KeyCode::KEY_DOWN,
-                                raw.value > 0,
-                                previous.map(|p| p > 0).unwrap_or(false),
-                            );
-                        } else {
-                            self.set_input_state(BTN_DPAD_UP, raw.value < 0);
-                            self.set_input_state(BTN_DPAD_DOWN, raw.value > 0);
-                        }
+                        self.set_input_state(BTN_DPAD_UP, raw.value < 0);
+                        self.set_input_state(BTN_DPAD_DOWN, raw.value > 0);
                     }
                     AXIS_Z if !self.dinput => {
                         self.set_input_state(BTN_LT, raw.value >= self.trigger_threshold)
@@ -1458,9 +1347,6 @@ impl Runtime {
                                     self.clear_rt_suppression();
                                 }
                             }
-                        } else if held && !was_held && self.picker_is_open() {
-                            self.picker_confirm_enter();
-                            self.arm_rt_suppression();
                         } else {
                             self.set_input_state(BTN_RT, held);
                         }
