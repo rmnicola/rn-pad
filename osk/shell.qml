@@ -271,13 +271,13 @@ ShellRoot {
                     GradientStop {
                       position: 0.0
                       color: keyCell.selected
-                        ? root.mixColor(root.themeAccent, "#ffffff", 0.75)
+                        ? root.mixColor(root.themeAccent, "#ffffff", 0.55)
                         : root.withAlpha(root.mixColor(root.themeForeground, root.themeBackground, 0.82), 0.20)
                     }
                     GradientStop {
                       position: 1.0
                       color: keyCell.selected
-                        ? root.mixColor(root.themeAccent, "#ffffff", 0.35)
+                        ? root.mixColor(root.themeAccent, "#ffffff", 0.22)
                         : root.withAlpha(root.mixColor(root.themeBackground, root.themeForeground, 0.03), 0.55)
                     }
                   }
@@ -326,10 +326,10 @@ ShellRoot {
                     antialiasing: true
                     gradient: Gradient {
                       orientation: Gradient.Vertical
-                      GradientStop { position: 0.0; color: "#f4f6f9" }
-                      GradientStop { position: 0.45; color: "#aeb7c2" }
-                      GradientStop { position: 0.55; color: "#8b95a3" }
-                      GradientStop { position: 1.0; color: "#e3e8ee" }
+                      GradientStop { position: 0.0; color: root.mixColor(root.themeAccent, "#ffffff", 0.78) }
+                      GradientStop { position: 0.45; color: root.mixColor(root.themeAccent, "#ffffff", 0.38) }
+                      GradientStop { position: 0.55; color: root.mixColor(root.themeAccent, "#ffffff", 0.18) }
+                      GradientStop { position: 1.0; color: root.mixColor(root.themeAccent, "#ffffff", 0.58) }
                     }
                     border.width: 1.5
                     border.color: keyCell.selected
