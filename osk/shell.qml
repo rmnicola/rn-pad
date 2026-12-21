@@ -65,7 +65,7 @@ ShellRoot {
       { t: "Enter", l: "↵ Enter", h: "RT", w: 2 }
     ],
     [
-      { t: "Shift", l: "⇧ Shift", h: "LT", w: 1 },
+      { t: "Shift", l: "⇧", h: "LT", w: 1 },
       { t: "z", l: "z", h: "", w: 1 }, { t: "x", l: "x", h: "", w: 1 },
       { t: "c", l: "c", h: "", w: 1 }, { t: "v", l: "v", h: "", w: 1 },
       { t: "b", l: "b", h: "", w: 1 }, { t: "n", l: "n", h: "", w: 1 },
@@ -290,6 +290,9 @@ ShellRoot {
                   // (like Steam's), kept clear of the main label.
                   Column {
                     anchors.centerIn: parent
+                    // Shift label left on 1-unit hinted keys so the corner
+                    // badge does not cover the text.
+                    anchors.horizontalCenterOffset: (modelData.w || 1) === 1 && modelData.h !== "" ? -11 : 0
                     spacing: 1
 
                     Text {
@@ -312,15 +315,15 @@ ShellRoot {
                     }
                   }
 
-                  // Controller hint as a Vader-style metallic button:
-                  // silver capsule, dark glyph, theme-accent glow ring.
+                  // Controller hint as a small Vader-style metallic badge
+                  // in the key's top corner, clear of the centered label.
                   Rectangle {
                     visible: modelData.h !== "" && modelData.t.length > 1
                     anchors.right: parent.right
-                    anchors.rightMargin: 7
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 6
-                    width: hintText.implicitWidth + 16
+                    anchors.rightMargin: 5
+                    anchors.top: parent.top
+                    anchors.topMargin: 5
+                    width: 23
                     height: 23
                     radius: 11.5
                     antialiasing: true
@@ -340,7 +343,7 @@ ShellRoot {
                       anchors.centerIn: parent
                       text: modelData.h
                       color: "#14181f"
-                      font.pixelSize: 12
+                      font.pixelSize: 11
                       font.weight: Font.Bold
                     }
                   }
