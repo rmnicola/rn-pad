@@ -84,10 +84,10 @@ ShellRoot {
     ]
   ]
 
-  readonly property int gap: 5
-  readonly property int pad: 12
-  readonly property int cellH: 54
-  readonly property int keyboardWidth: 1020
+  readonly property int gap: 6
+  readonly property int pad: 14
+  readonly property int cellH: 62
+  readonly property int keyboardWidth: 1120
   readonly property int keyboardHeight: 5 * cellH + 4 * gap + 2 * pad
 
   function symbolOf(k) {
@@ -302,7 +302,7 @@ ShellRoot {
                       height: 16
                       text: modelData.h
                       color: root.withAlpha(root.mixColor(root.themeMuted, root.themeForeground, 0.45), 0.95)
-                      font.pixelSize: 13
+                      font.pixelSize: 14
                     }
 
                     Text {
@@ -310,7 +310,7 @@ ShellRoot {
                       height: 27
                       text: root.displayLabel(modelData)
                       color: keyCell.selected ? "#0b1220" : root.themeForeground
-                      font.pixelSize: modelData.t.length === 1 ? 21 : 15
+                      font.pixelSize: modelData.t.length === 1 ? 22 : 16
                       font.weight: keyCell.selected ? Font.DemiBold : Font.Medium
                     }
                   }
