@@ -1021,8 +1021,9 @@ impl Runtime {
         self.stop_all_actions();
         self.active_inputs.clear();
         self.keyboard.active = true;
-        self.keyboard.row = 0;
-        self.keyboard.col = 0;
+        // Start near the middle (home row, 'g') instead of the top-left.
+        self.keyboard.row = 2;
+        self.keyboard.col = 5;
         self.keyboard.shift = false;
         self.keyboard.trigger_shift = false;
         self.keyboard.trigger_symbols = false;
