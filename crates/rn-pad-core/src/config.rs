@@ -133,6 +133,10 @@ pub enum Action {
         keys: Vec<String>,
         #[serde(default)]
         repeat_ms: Option<u64>,
+        /// Fire once on button release instead of on press (never repeats
+        /// while held). A chord completing while held cancels the release.
+        #[serde(default)]
+        on_release: bool,
     },
     MouseButton {
         button: MouseButton,

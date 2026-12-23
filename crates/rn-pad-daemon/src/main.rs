@@ -140,6 +140,7 @@ enum CompiledAction {
     Key {
         keys: Vec<KeyCode>,
         repeat: Option<Duration>,
+        on_release: bool,
     },
     MouseButton {
         button: KeyCode,
@@ -193,7 +194,11 @@ fn mouse_step(x: f64, y: f64, mouse: RightMouse, dt: f64) -> (f64, f64) {
 
 fn compile_action(action: &Action) -> Result<CompiledAction> {
     Ok(match action {
-        Action::Key { keys, repeat_ms } => {
+        Action::Key {
+            keys,
+            repeat_ms,
+            on_release,
+        } => {
             let mut codes = Vec::with_capacity(keys.len());
             for name in keys {
                 let code = key_code_from_name(name)
@@ -206,6 +211,7 @@ fn compile_action(action: &Action) -> Result<CompiledAction> {
                 CompiledAction::Key {
                     keys: codes,
                     repeat: repeat_ms.map(Duration::from_millis),
+                    on_release: *on_release,
                 }
             }
         }
@@ -748,6 +754,7 @@ struct Runtime {
     active_actions: HashMap<u16, ActiveAction>,
     chord_codes: HashSet<u16>,
     pending_chord_actions: HashMap<u16, Instant>,
+    release_pending: HashSet<u16>,
     axes: HashMap<u16, i32>,
     trigger_threshold: i32,
     game_active: bool,
@@ -787,6 +794,7 @@ impl Runtime {
             active_actions: HashMap::new(),
             chord_codes,
             pending_chord_actions: HashMap::new(),
+            release_pending: HashSet::new(),
             axes: HashMap::new(),
             trigger_threshold: config.desktop.trigger_threshold,
             game_active: false,
@@ -810,6 +818,7 @@ impl Runtime {
 
     fn stop_all_actions(&mut self) {
         self.pending_chord_actions.clear();
+        self.release_pending.clear();
         let keys: Vec<u16> = self.active_actions.keys().copied().collect();
         for code in keys {
             if let Some(active) = self.active_actions.remove(&code) {
@@ -897,7 +906,23 @@ impl Runtime {
             let chord_fired = self.check_chords();
             if chord_fired {
                 self.pending_chord_actions.remove(&code);
+                // A fired chord consumes its members: drop their held
+                // on-release actions too (e.g. RB held, then A completes
+                // RB+A — the Enter fires, no Ctrl+Tab on RB release).
+                self.release_pending
+                    .retain(|c| !self.chord_codes.contains(c));
                 return;
+            }
+            // On-release keys wait for key-up and never enter the grace
+            // flush or the repeat loop: press records, release taps once.
+            if self.desktop_enabled() {
+                if let Some(CompiledAction::Key {
+                    on_release: true, ..
+                }) = self.actions.input_actions.get(&code)
+                {
+                    self.release_pending.insert(code);
+                    return;
+                }
             }
             if self.chord_codes.contains(&code) {
                 if self.desktop_enabled() && self.actions.input_actions.contains_key(&code) {
@@ -911,6 +936,20 @@ impl Runtime {
                     self.execute_input_action(code, action);
                 }
             }
+            return;
+        }
+        if self.release_pending.remove(&code) {
+            // Tap: emit the key chord down and straight back up so a held
+            // button can never auto-repeat it.
+            if self.desktop_enabled() {
+                if let Some(action) = self.actions.input_actions.get(&code).cloned() {
+                    self.execute_input_action(code, action);
+                    if let Some(active) = self.active_actions.remove(&code) {
+                        self.emit_release(&active.action);
+                    }
+                }
+            }
+            self.check_chords();
             return;
         }
         let had_pending = self.pending_chord_actions.remove(&code).is_some();
