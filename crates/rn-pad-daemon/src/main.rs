@@ -113,6 +113,9 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             ec.command.join(" ")
         );
     }
+    for hc in &chords.hold_chords {
+        println!("chord hold {}: {:?} -> {:?}", hc.name, hc.codes, hc.keys);
+    }
     for tc in &chords.type_text_chords {
         // Never print the secret: only where it comes from and whether it
         // is currently available.
@@ -282,42 +285,13 @@ fn compile_actions(config: &Config) -> Result<CompiledActions> {
         input_actions.insert(code, compiled);
     }
 
-    // Keys needed by the built-in on-screen keyboard.
-    let mut osk_names: Vec<String> = Vec::new();
-    for c in 'a'..='z' {
-        osk_names.push(c.to_string());
-    }
-    for c in '0'..='9' {
-        osk_names.push(c.to_string());
-    }
-    for name in [
-        "semicolon",
-        "comma",
-        "dot",
-        "minus",
-        "equal",
-        "leftbrace",
-        "rightbrace",
-        "backslash",
-        "apostrophe",
-        "grave",
-        "space",
-        "enter",
-        "tab",
-        "backspace",
-        "leftshift",
-        "left",
-        "right",
-        "up",
-        "down",
-    ] {
-        osk_names.push(name.to_string());
-    }
-    for name in osk_names {
-        if let Some(key) = key_code_from_name(&name) {
-            if !keyboard_keys.contains(&key) {
-                keyboard_keys.push(key);
-            }
+    let held_keys = compile_chords(config)
+        .hold_chords
+        .into_iter()
+        .flat_map(|hc| hc.keys);
+    for key in typing_keys().into_iter().chain(held_keys) {
+        if !keyboard_keys.contains(&key) {
+            keyboard_keys.push(key);
         }
     }
 
@@ -410,6 +384,13 @@ impl SecretSource {
 }
 
 #[derive(Debug, Clone)]
+struct CompiledHoldChord {
+    name: String,
+    codes: Vec<u16>,
+    keys: Vec<KeyCode>,
+}
+
+#[derive(Debug, Clone)]
 struct CompiledTypeTextChord {
     name: String,
     codes: Vec<u16>,
@@ -421,6 +402,7 @@ struct CompiledChords {
     toggle_game: Option<Vec<u16>>,
     exec_chords: Vec<CompiledExecChord>,
     type_text_chords: Vec<CompiledTypeTextChord>,
+    hold_chords: Vec<CompiledHoldChord>,
 }
 
 impl CompiledChords {
@@ -538,10 +520,27 @@ fn compile_chords(config: &Config) -> CompiledChords {
             });
         }
     }
+    let mut hold_chords = Vec::new();
+    for (name, chord) in &config.chords.hold {
+        let keys: Option<Vec<KeyCode>> =
+            chord.keys.iter().map(|k| key_code_from_name(k)).collect();
+        let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
+            eprintln!("rn-pad: chord hold `{name}` desabilitado: teclas inválidas");
+            continue;
+        };
+        if let Some(codes) = compile_chord(&chord.buttons, name) {
+            hold_chords.push(CompiledHoldChord {
+                name: name.clone(),
+                codes,
+                keys,
+            });
+        }
+    }
     CompiledChords {
         toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
         exec_chords,
         type_text_chords,
+        hold_chords,
     }
 }
 
@@ -880,6 +879,26 @@ fn char_to_key(ch: char) -> Option<(KeyCode, bool)> {
     Some((key_code_from_name(&name)?, shift))
 }
 
+/// Every key the on-screen keyboard and `type_text` can press. The virtual
+/// keyboard has to declare them up front: the kernel silently drops any other.
+/// Taken from `char_to_key`, so a character mapped there is always declared.
+fn typing_keys() -> Vec<KeyCode> {
+    let mut keys: Vec<KeyCode> = (' '..='~')
+        .filter_map(|ch| char_to_key(ch).map(|(key, _)| key))
+        .collect();
+    keys.extend([
+        KeyCode::KEY_ENTER,
+        KeyCode::KEY_TAB,
+        KeyCode::KEY_BACKSPACE,
+        KeyCode::KEY_LEFTSHIFT,
+        KeyCode::KEY_LEFT,
+        KeyCode::KEY_RIGHT,
+        KeyCode::KEY_UP,
+        KeyCode::KEY_DOWN,
+    ]);
+    keys
+}
+
 // Steam-inspired layout. Tokens longer than one char are special keys;
 // single-char tokens are emitted through char_to_key (with the symbol
 // mapping below applied while LB is held / Shift is active).
@@ -1014,6 +1033,9 @@ struct Runtime {
     toggle_game_was: bool,
     exec_chord_was: Vec<bool>,
     type_text_was: Vec<bool>,
+    hold_was: Vec<bool>,
+    /// Hold chords whose keys are down right now.
+    hold_down: Vec<bool>,
     secret_env_names: Vec<String>,
     rt_suppress_until: Option<Instant>,
     rt_key_down: bool,
@@ -1043,6 +1065,10 @@ impl Runtime {
         for tc in &chords.type_text_chords {
             chord_codes.extend(tc.codes.iter().copied());
         }
+        for hc in &chords.hold_chords {
+            chord_codes.extend(hc.codes.iter().copied());
+        }
+        let hold_count = chords.hold_chords.len();
         let exec_count = chords.exec_chords.len();
         let type_text_count = chords.type_text_chords.len();
         let secret_env_names = chords.secret_env_names();
@@ -1061,6 +1087,8 @@ impl Runtime {
             toggle_game_was: false,
             exec_chord_was: vec![false; exec_count],
             type_text_was: vec![false; type_text_count],
+            hold_was: vec![false; hold_count],
+            hold_down: vec![false; hold_count],
             secret_env_names,
             rt_suppress_until: None,
             rt_key_down: false,
@@ -1114,7 +1142,18 @@ impl Runtime {
                 self.emit_release(&active.action);
             }
         }
+        for i in 0..self.hold_down.len() {
+            self.release_hold(i);
+        }
         self.mouse_accum = (0.0, 0.0);
+    }
+
+    fn release_hold(&mut self, i: usize) {
+        if std::mem::take(&mut self.hold_down[i]) {
+            let _ = self
+                .output
+                .key_chord(&self.chords.hold_chords[i].keys, false);
+        }
     }
 
     fn emit_release(&mut self, action: &CompiledAction) {
@@ -1281,6 +1320,21 @@ impl Runtime {
             } else {
                 eprintln!("rn-pad: chord exec `{name}` ignorado no modo jogo");
             }
+        }
+        for i in 0..self.chords.hold_chords.len() {
+            let hc = &self.chords.hold_chords[i];
+            let all = hc.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.hold_was[i] {
+                fired = true;
+                if self.desktop_enabled() {
+                    eprintln!("rn-pad: chord hold `{}`", hc.name);
+                    let _ = self.output.key_chord(&hc.keys, true);
+                    self.hold_down[i] = true;
+                }
+            } else if !all {
+                self.release_hold(i);
+            }
+            self.hold_was[i] = all;
         }
         let mut to_type: Vec<(String, SecretSource)> = Vec::new();
         for (i, tc) in self.chords.type_text_chords.iter().enumerate() {
@@ -1982,6 +2036,64 @@ mod tests {
         assert_eq!(symbol_of('['), '{');
         assert_eq!(symbol_of('/'), '?');
         assert_eq!(symbol_of('q'), 'q');
+    }
+
+    #[test]
+    fn virtual_keyboard_declares_every_typed_key() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        let declared = compile_actions(&config).unwrap().keyboard_keys;
+        for ch in ' '..='~' {
+            let (key, _) = char_to_key(ch).unwrap_or_else(|| panic!("no key for {ch:?}"));
+            assert!(declared.contains(&key), "{ch:?} is not declared");
+        }
+    }
+
+    #[test]
+    fn hold_chord_compiles_and_declares_its_keys() {
+        let config: Config = serde_json::from_str(
+            r#"{"chords":{"hold":{
+                "dictation":{"buttons":["lb","a"],"keys":["rightalt"]},
+                "bad":{"buttons":["lb","b"],"keys":["nope"]}}}}"#,
+        )
+        .unwrap();
+        let chords = compile_chords(&config);
+        assert_eq!(chords.hold_chords.len(), 1);
+        assert_eq!(chords.hold_chords[0].codes, vec![310, 304]);
+        assert_eq!(chords.hold_chords[0].keys, vec![KeyCode::KEY_RIGHTALT]);
+        let declared = compile_actions(&config).unwrap().keyboard_keys;
+        assert!(declared.contains(&KeyCode::KEY_RIGHTALT));
+    }
+
+    /// Presses a real (harmless) key through uinput: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn hold_chord_follows_buttons_and_game_mode() {
+        let config: Config = serde_json::from_str(
+            r#"{"chords":{"toggle_game":[319,318],"hold":{
+                "x":{"buttons":["lb","a"],"keys":["leftshift"]}}}}"#,
+        )
+        .unwrap();
+        let actions = compile_actions(&config).unwrap();
+        let output = VirtualOutput::new(&actions.keyboard_keys).unwrap();
+        let mut rt = Runtime::new(&config, output, actions, compile_chords(&config));
+        let mut press = |rt: &mut Runtime, codes: &[u16], down: bool| {
+            for code in codes {
+                rt.set_input_state(*code, down);
+            }
+            rt.hold_down[0]
+        };
+        assert!(press(&mut rt, &[310, 304], true));
+        assert!(!press(&mut rt, &[304], false), "releasing A lets go");
+        assert!(press(&mut rt, &[304], true));
+        // Game mode turned on mid-hold lets go, and keeps the chord off.
+        assert!(!press(&mut rt, &[319, 318], true));
+        press(&mut rt, &[319, 318, 310, 304], false);
+        assert!(!press(&mut rt, &[310, 304], true));
+        press(&mut rt, &[310, 304], false);
+        press(&mut rt, &[319, 318], true);
+        press(&mut rt, &[319, 318], false);
+        assert!(press(&mut rt, &[310, 304], true), "back on the desktop");
+        press(&mut rt, &[310, 304], false);
     }
 
     #[test]
