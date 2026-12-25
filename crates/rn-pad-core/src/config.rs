@@ -13,6 +13,26 @@ pub struct Config {
     pub desktop: DesktopConfig,
     #[serde(default)]
     pub chords: ChordsConfig,
+    #[serde(default)]
+    pub passthrough: PassthroughConfig,
+}
+
+/// Apps that read the controller themselves (e.g. Kodi). While one of them
+/// is focused, the desktop mapping is off; it comes back on focus change.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PassthroughConfig {
+    /// Hyprland window classes, compared case-insensitively.
+    #[serde(default)]
+    pub classes: Vec<String>,
+    /// Names of `chords.exec` entries that keep working in those apps.
+    #[serde(default)]
+    pub allow_exec: Vec<String>,
+}
+
+impl PassthroughConfig {
+    pub fn matches(&self, class: &str) -> bool {
+        self.classes.iter().any(|c| c.eq_ignore_ascii_case(class))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +205,8 @@ pub struct ChordsConfig {
     pub toggle_game: Vec<ButtonSpec>,
     #[serde(default)]
     pub exec: std::collections::BTreeMap<String, ExecChord>,
+    #[serde(default)]
+    pub type_text: std::collections::BTreeMap<String, TypeTextChord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +215,23 @@ pub struct ExecChord {
     pub buttons: Vec<ButtonSpec>,
     #[serde(default)]
     pub command: Vec<String>,
+}
+
+/// Chord that types a secret (e.g. the Bitwarden master password) into the
+/// focused application. The secret itself never lives in the config: exactly
+/// one source must be set — `env` (name of an environment variable in the
+/// daemon's own process environment) or `secret_service`/`secret_item`
+/// (GNOME Keyring / Secret Service item, read via `secret-tool lookup`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TypeTextChord {
+    #[serde(default)]
+    pub buttons: Vec<ButtonSpec>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub secret_service: Option<String>,
+    #[serde(default)]
+    pub secret_item: Option<String>,
 }
 
 impl Config {

@@ -1,4 +1,13 @@
 {
+  "passthrough": {
+    "classes": [
+      "kodi"
+    ],
+    "allow_exec": [
+      "tv_switch",
+      "tv_off"
+    ]
+  },
   "controller": {
     "name_contains": "VADER4",
     "profile": "dinput"
@@ -230,6 +239,17 @@
           "omarchy.image-picker",
           "{\"source\":\"backgrounds\"}"
         ]
+      }
+    },
+    "type_text": {
+      "bitwarden": {
+        "buttons": [
+          "lb",
+          "rb",
+          "r3"
+        ],
+        "secret_service": "rn-pad",
+        "secret_item": "bitwarden"
       }
     }
   }
