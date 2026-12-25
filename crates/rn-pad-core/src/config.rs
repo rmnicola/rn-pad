@@ -207,6 +207,17 @@ pub struct ChordsConfig {
     pub exec: std::collections::BTreeMap<String, ExecChord>,
     #[serde(default)]
     pub type_text: std::collections::BTreeMap<String, TypeTextChord>,
+    /// Named chords that hold keys down for as long as the buttons are held.
+    #[serde(default)]
+    pub hold: BTreeMap<String, HoldChord>,
+}
+
+/// Holds `keys` (names as in `Action::Key`) while every button is held, such
+/// as Right Alt for push-to-talk dictation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HoldChord {
+    pub buttons: Vec<ButtonSpec>,
+    pub keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

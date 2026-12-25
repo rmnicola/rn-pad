@@ -163,6 +163,11 @@ Chords (pensados para uma mão, lado direito):
   controle sozinhas (ex.: `kodi`). Com uma delas em foco os atalhos de desktop
   ficam desligados, exceto os chords `exec` listados em `allow_exec`; ao focar
   outra janela (ex.: o mpv aberto pelo Kodi) eles voltam sozinhos.
+- `hold.dictation` = `LB + A` = `[310, 304]`: segura o `Right Alt` enquanto os
+  botões estiverem apertados, ou seja, o ditado do Omarchy: segura para falar,
+  solta para escrever. `chords.hold` aceita quaisquer teclas em `keys`. Não
+  funciona no modo jogo (ativá-lo solta a tecla), nem com um app de
+  `passthrough` em foco ou o teclado virtual aberto (`LB + A` ali é o símbolo).
 - `type_text.bitwarden` = `LB + RB + R3` = `[310, 311, 318]`: digita a
   senha-mestra do Bitwarden (item `bitwarden` do serviço `rn-pad` no GNOME
   Keyring; ver `rn-pad-bitwarden-set` nos Dotfiles). Só no modo desktop e

@@ -163,6 +163,17 @@
     "workspace_count": 5
   },
   "chords": {
+    "hold": {
+      "dictation": {
+        "buttons": [
+          "lb",
+          "a"
+        ],
+        "keys": [
+          "rightalt"
+        ]
+      }
+    },
     "toggle_game": [
       319,
       318
