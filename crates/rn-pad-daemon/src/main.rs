@@ -113,6 +113,31 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             ec.command.join(" ")
         );
     }
+    for tc in &chords.type_text_chords {
+        // Never print the secret: only where it comes from and whether it
+        // is currently available.
+        let available = tc.source.is_available();
+        println!(
+            "chord type_text {}: {:?} -> {} ({})",
+            tc.name,
+            tc.codes,
+            tc.source.describe(),
+            if available {
+                "segredo disponível"
+            } else {
+                "segredo NÃO disponível"
+            }
+        );
+    }
+    println!(
+        "passthrough: classes {:?}, chords exec mantidos {:?}",
+        config.passthrough.classes, config.passthrough.allow_exec
+    );
+    for name in &config.passthrough.allow_exec {
+        if !chords.exec_chords.iter().any(|ec| &ec.name == name) {
+            println!("passthrough: chord exec `{name}` não existe ou está inválido");
+        }
+    }
     match find_controller(&config.controller.name_contains)? {
         Some((path, dev)) => println!(
             "controle: {} ({})",
@@ -354,10 +379,102 @@ struct CompiledExecChord {
     command: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+enum SecretSource {
+    Env(String),
+    SecretTool { service: String, item: String },
+}
+
+impl SecretSource {
+    /// Short description safe to log (never carries the secret itself).
+    fn describe(&self) -> String {
+        match self {
+            SecretSource::Env(name) => format!("variável de ambiente `{name}`"),
+            SecretSource::SecretTool { service, item } => {
+                format!("item `{item}` do serviço `{service}` no cofre da sessão")
+            }
+        }
+    }
+    fn is_available(&self) -> bool {
+        match self {
+            SecretSource::Env(name) => std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false),
+            SecretSource::SecretTool { service, item } => lookup_secret(service, item).is_some(),
+        }
+    }
+    fn resolve(&self) -> Option<String> {
+        match self {
+            SecretSource::Env(name) => std::env::var(name).ok().filter(|v| !v.is_empty()),
+            SecretSource::SecretTool { service, item } => lookup_secret(service, item),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledTypeTextChord {
+    name: String,
+    codes: Vec<u16>,
+    source: SecretSource,
+}
+
 #[derive(Debug, Default)]
 struct CompiledChords {
     toggle_game: Option<Vec<u16>>,
     exec_chords: Vec<CompiledExecChord>,
+    type_text_chords: Vec<CompiledTypeTextChord>,
+}
+
+impl CompiledChords {
+    /// Env var names holding secrets; scrubbed from every child process.
+    fn secret_env_names(&self) -> Vec<String> {
+        self.type_text_chords
+            .iter()
+            .filter_map(|tc| match &tc.source {
+                SecretSource::Env(name) => Some(name.clone()),
+                SecretSource::SecretTool { .. } => None,
+            })
+            .collect()
+    }
+}
+
+/// Reads a secret from the Secret Service (GNOME Keyring) via `secret-tool`.
+/// Returns None when the item does not exist, the keyring is locked, or the
+/// lookup takes too long (a locked keyring may try to prompt the user).
+/// The secret travels over a pipe only; it is never logged.
+fn lookup_secret(service: &str, item: &str) -> Option<String> {
+    use std::io::Read;
+    let mut cmd = ProcessCommand::new("secret-tool");
+    cmd.args(["lookup", "service", service, "item", item])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut out = Vec::new();
+    child.stdout.take()?.read_to_end(&mut out).ok()?;
+    let text = String::from_utf8(out).ok()?;
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
 fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
@@ -392,9 +509,39 @@ fn compile_chords(config: &Config) -> CompiledChords {
             });
         }
     }
+    let mut type_text_chords = Vec::new();
+    for (name, chord) in &config.chords.type_text {
+        let source = match (&chord.env, &chord.secret_service, &chord.secret_item) {
+            (Some(env), None, None) if !env.trim().is_empty() => {
+                Some(SecretSource::Env(env.clone()))
+            }
+            (None, Some(service), Some(item))
+                if !service.trim().is_empty() && !item.trim().is_empty() =>
+            {
+                Some(SecretSource::SecretTool {
+                    service: service.clone(),
+                    item: item.clone(),
+                })
+            }
+            _ => {
+                eprintln!(
+                    "rn-pad: chord type_text `{name}` desabilitado: defina `env` OU `secret_service`+`secret_item`"
+                );
+                None
+            }
+        };
+        if let (Some(source), Some(codes)) = (source, compile_chord(&chord.buttons, name)) {
+            type_text_chords.push(CompiledTypeTextChord {
+                name: name.clone(),
+                codes,
+                source,
+            });
+        }
+    }
     CompiledChords {
         toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
         exec_chords,
+        type_text_chords,
     }
 }
 
@@ -529,6 +676,106 @@ enum Msg {
     Event(RawEvent),
     ControllerConnected(String),
     ControllerLost(String),
+    /// Class of the focused window (empty when none / unknown).
+    Focus(String),
+}
+
+fn parse_active_window(line: &str) -> Option<&str> {
+    let data = line.strip_prefix("activewindow>>")?;
+    Some(data.split_once(',').map_or(data, |(class, _)| class))
+}
+
+fn focused_class(scrub_env: &[String]) -> Option<String> {
+    let mut cmd = ProcessCommand::new("hyprctl");
+    cmd.args(["-j", "activewindow"]);
+    for name in scrub_env {
+        cmd.env_remove(name);
+    }
+    let output = cmd.output().ok().filter(|o| o.status.success())?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    Some(value.get("class")?.as_str()?.to_string())
+}
+
+/// Follows Hyprland's event socket and reports the focused window class.
+/// If the socket goes away the class falls back to empty (desktop mapping).
+fn focus_thread(tx: Sender<Msg>, scrub_env: Vec<String>) {
+    use std::io::{BufRead, BufReader};
+    let (Some(runtime), Some(signature)) = (
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
+    ) else {
+        eprintln!("rn-pad: sem sessão Hyprland no ambiente; passthrough por foco desligado");
+        return;
+    };
+    let path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(signature)
+        .join(".socket2.sock");
+    loop {
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
+            // Connected first, queried second: a change in between is queued.
+            let class = focused_class(&scrub_env).unwrap_or_default();
+            if tx.send(Msg::Focus(class)).is_err() {
+                return;
+            }
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(n) if n > 0 => {}
+                    _ => break,
+                }
+                let text = String::from_utf8_lossy(&line);
+                if let Some(class) = parse_active_window(text.trim_end_matches('\n')) {
+                    if tx.send(Msg::Focus(class.to_string())).is_err() {
+                        return;
+                    }
+                }
+            }
+            if tx.send(Msg::Focus(String::new())).is_err() {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// Who owns the controller: manual game mode, or a focused passthrough app.
+#[derive(Debug, Default)]
+struct ModeState {
+    game_active: bool,
+    passthrough: bool,
+    /// Manual chord re-enabled the desktop mapping inside a passthrough app;
+    /// lasts until the focus leaves it.
+    passthrough_override: bool,
+}
+
+impl ModeState {
+    fn desktop_enabled(&self) -> bool {
+        !self.game_active && (!self.passthrough || self.passthrough_override)
+    }
+
+    /// Returns true when the focus change altered the passthrough state.
+    fn set_passthrough(&mut self, passthrough: bool) -> bool {
+        if self.passthrough == passthrough {
+            return false;
+        }
+        self.passthrough = passthrough;
+        self.passthrough_override = false;
+        true
+    }
+
+    fn toggle(&mut self) {
+        if !self.passthrough {
+            self.game_active = !self.game_active;
+        } else if self.desktop_enabled() {
+            self.passthrough_override = false;
+        } else {
+            self.game_active = false;
+            self.passthrough_override = true;
+        }
+    }
 }
 
 fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
@@ -692,17 +939,23 @@ fn symbol_of(ch: char) -> char {
     }
 }
 
-fn spawn_detached(command: &[String]) -> Result<()> {
+fn spawn_detached(command: &[String], scrub_env: &[String]) -> Result<()> {
     if command.is_empty() {
         bail!("ação exec sem comando");
     }
-    let child = ProcessCommand::new("setsid")
-        .arg("-f")
+    let mut cmd = ProcessCommand::new("setsid");
+    cmd.arg("-f")
         .arg(&command[0])
         .args(&command[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // A secret held in the daemon's environment (type_text `env` source)
+    // must never leak into detached children.
+    for name in scrub_env {
+        cmd.env_remove(name);
+    }
+    let child = cmd
         .spawn()
         .with_context(|| format!("executando {}", command.join(" ")))?;
     thread::spawn(move || {
@@ -757,9 +1010,11 @@ struct Runtime {
     release_pending: HashSet<u16>,
     axes: HashMap<u16, i32>,
     trigger_threshold: i32,
-    game_active: bool,
+    mode: ModeState,
     toggle_game_was: bool,
     exec_chord_was: Vec<bool>,
+    type_text_was: Vec<bool>,
+    secret_env_names: Vec<String>,
     rt_suppress_until: Option<Instant>,
     rt_key_down: bool,
     rt_axis_down: bool,
@@ -785,7 +1040,12 @@ impl Runtime {
         for ec in &chords.exec_chords {
             chord_codes.extend(ec.codes.iter().copied());
         }
+        for tc in &chords.type_text_chords {
+            chord_codes.extend(tc.codes.iter().copied());
+        }
         let exec_count = chords.exec_chords.len();
+        let type_text_count = chords.type_text_chords.len();
+        let secret_env_names = chords.secret_env_names();
         Self {
             output,
             actions,
@@ -797,9 +1057,11 @@ impl Runtime {
             release_pending: HashSet::new(),
             axes: HashMap::new(),
             trigger_threshold: config.desktop.trigger_threshold,
-            game_active: false,
+            mode: ModeState::default(),
             toggle_game_was: false,
             exec_chord_was: vec![false; exec_count],
+            type_text_was: vec![false; type_text_count],
+            secret_env_names,
             rt_suppress_until: None,
             rt_key_down: false,
             rt_axis_down: false,
@@ -813,7 +1075,34 @@ impl Runtime {
     }
 
     fn desktop_enabled(&self) -> bool {
-        !self.game_active
+        self.mode.desktop_enabled()
+    }
+
+    fn exec_chord_allowed(&self, name: &str) -> bool {
+        self.desktop_enabled()
+            || (!self.mode.game_active
+                && self
+                    .config
+                    .passthrough
+                    .allow_exec
+                    .iter()
+                    .any(|allowed| allowed == name))
+    }
+
+    fn on_focus(&mut self, class: &str) {
+        let passthrough = self.config.passthrough.matches(class);
+        if !self.mode.set_passthrough(passthrough) {
+            return;
+        }
+        self.stop_all_actions();
+        if passthrough {
+            if self.keyboard.active {
+                self.exit_keyboard_mode();
+            }
+            eprintln!("rn-pad: foco em `{class}` — controle entregue ao app");
+        } else {
+            eprintln!("rn-pad: foco saiu do app — atalhos de desktop de volta");
+        }
     }
 
     fn stop_all_actions(&mut self) {
@@ -861,7 +1150,7 @@ impl Runtime {
                 let _ = self.output.mouse_wheel(*up);
             }
             CompiledAction::Exec { command } => {
-                if let Err(err) = spawn_detached(command) {
+                if let Err(err) = self.spawn_detached_scrubbed(command) {
                     eprintln!("rn-pad: falha ao executar `{}`: {err:#}", command.join(" "));
                 }
             }
@@ -987,19 +1276,67 @@ impl Runtime {
             self.exec_chord_was[i] = all;
         }
         for (name, command) in to_fire {
-            if self.desktop_enabled() {
+            if self.exec_chord_allowed(&name) {
                 self.on_exec_chord(&name, &command);
             } else {
                 eprintln!("rn-pad: chord exec `{name}` ignorado no modo jogo");
             }
         }
+        let mut to_type: Vec<(String, SecretSource)> = Vec::new();
+        for (i, tc) in self.chords.type_text_chords.iter().enumerate() {
+            let all =
+                !tc.codes.is_empty() && tc.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.type_text_was[i] {
+                fired = true;
+                to_type.push((tc.name.clone(), tc.source.clone()));
+            }
+            self.type_text_was[i] = all;
+        }
+        for (name, source) in to_type {
+            if self.desktop_enabled() {
+                self.on_type_text_chord(&name, &source);
+            } else {
+                eprintln!("rn-pad: chord type_text `{name}` ignorado no modo jogo");
+            }
+        }
         fired
     }
 
+    fn on_type_text_chord(&mut self, name: &str, source: &SecretSource) {
+        let Some(secret) = source.resolve() else {
+            eprintln!(
+                "rn-pad: chord type_text `{name}`: segredo indisponível ({})",
+                source.describe()
+            );
+            return;
+        };
+        eprintln!("rn-pad: chord type_text `{name}`: digitando segredo");
+        self.type_secret(&secret);
+    }
+
+    /// Types a secret char by char through the virtual keyboard (US layout,
+    /// same mapping as the on-screen keyboard). Unmappable characters are
+    /// skipped and only counted — the secret itself is never logged.
+    fn type_secret(&mut self, secret: &str) {
+        let mut skipped = 0usize;
+        for ch in secret.chars() {
+            match char_to_key(ch) {
+                Some((key, shift)) => {
+                    let _ = self.emit_key(key, shift);
+                    thread::sleep(Duration::from_millis(2));
+                }
+                None => skipped += 1,
+            }
+        }
+        if skipped > 0 {
+            eprintln!("rn-pad: type_text: {skipped} caractere(s) sem mapeamento ignorado(s)");
+        }
+    }
+
     fn on_toggle_game_chord(&mut self) {
-        self.game_active = !self.game_active;
+        self.mode.toggle();
         self.stop_all_actions();
-        if self.game_active {
+        if !self.desktop_enabled() {
             eprintln!("rn-pad: modo jogo ATIVADO — atalhos de desktop desligados");
         } else {
             eprintln!("rn-pad: modo jogo DESATIVADO — atalhos de desktop religados");
@@ -1008,9 +1345,13 @@ impl Runtime {
 
     fn on_exec_chord(&mut self, name: &str, command: &[String]) {
         eprintln!("rn-pad: chord exec `{name}` -> {}", command.join(" "));
-        if let Err(err) = spawn_detached(command) {
+        if let Err(err) = self.spawn_detached_scrubbed(command) {
             eprintln!("rn-pad: falha no chord exec `{name}`: {err:#}");
         }
+    }
+
+    fn spawn_detached_scrubbed(&self, command: &[String]) -> Result<()> {
+        spawn_detached(command, &self.secret_env_names)
     }
 
     fn write_osk_state(&self) {
@@ -1041,13 +1382,16 @@ impl Runtime {
             );
             return;
         }
-        match ProcessCommand::new("qs")
+        let mut osk_cmd = ProcessCommand::new("qs");
+        osk_cmd
             .args(["-p", &path.to_string_lossy()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        for name in &self.secret_env_names {
+            osk_cmd.env_remove(name);
+        }
+        match osk_cmd.spawn() {
             Ok(child) => self.keyboard.osk_child = Some(child),
             Err(err) => eprintln!("rn-pad: falha ao abrir teclado virtual (qs): {err}"),
         }
@@ -1202,10 +1546,12 @@ impl Runtime {
     }
 
     fn cycle_workspace(&mut self, delta: i64) {
-        let output = match ProcessCommand::new("hyprctl")
-            .args(["-j", "activeworkspace"])
-            .output()
-        {
+        let mut hyprctl = ProcessCommand::new("hyprctl");
+        hyprctl.args(["-j", "activeworkspace"]);
+        for name in &self.secret_env_names {
+            hyprctl.env_remove(name);
+        }
+        let output = match hyprctl.output() {
             Ok(output) if output.status.success() => output,
             _ => return,
         };
@@ -1218,12 +1564,15 @@ impl Runtime {
         };
         let target = workspace_target(id, delta, self.workspace_count.max(1) as i64);
         eprintln!("rn-pad: workspace {id} -> {target}");
-        let _ = ProcessCommand::new("hyprctl")
-            .args([
-                "dispatch",
-                &format!("hl.dsp.focus({{ workspace = \"{target}\" }})"),
-            ])
-            .output();
+        let mut dispatch = ProcessCommand::new("hyprctl");
+        dispatch.args([
+            "dispatch",
+            &format!("hl.dsp.focus({{ workspace = \"{target}\" }})"),
+        ]);
+        for name in &self.secret_env_names {
+            dispatch.env_remove(name);
+        }
+        let _ = dispatch.output();
     }
 
     fn handle_raw(&mut self, raw: RawEvent) {
@@ -1554,6 +1903,12 @@ fn run_daemon(config: Config) -> Result<()> {
         thread::spawn(move || controller_thread(tx, name_contains));
     }
 
+    if !config.passthrough.classes.is_empty() {
+        let tx = tx.clone();
+        let scrub_env = runtime.secret_env_names.clone();
+        thread::spawn(move || focus_thread(tx, scrub_env));
+    }
+
     eprintln!(
         "rn-pad: daemon iniciado; procurando controle contendo `{}`",
         config.controller.name_contains,
@@ -1566,6 +1921,7 @@ fn run_daemon(config: Config) -> Result<()> {
         let timeout = next_tick.saturating_duration_since(now);
         match rx.recv_timeout(timeout) {
             Ok(Msg::Event(raw)) => runtime.handle_raw(raw),
+            Ok(Msg::Focus(class)) => runtime.on_focus(&class),
             Ok(Msg::ControllerConnected(name)) => {
                 eprintln!("rn-pad: controle conectado: {name}");
             }
@@ -1655,5 +2011,123 @@ mod tests {
         // Omarchy monitor blocks stay 10 workspaces wide; 6..10 are outside
         // the first-five cycle, so next wraps back into slot 1.
         assert_eq!(workspace_target(6, 1, 5), 1);
+    }
+
+    #[test]
+    fn active_window_event_yields_class() {
+        assert_eq!(parse_active_window("activewindow>>kodi,Kodi"), Some("kodi"));
+        assert_eq!(
+            parse_active_window("activewindow>>mpv,a, b, c"),
+            Some("mpv")
+        );
+        assert_eq!(parse_active_window("activewindow>>,"), Some(""));
+        assert_eq!(parse_active_window("activewindowv2>>55d0"), None);
+        assert_eq!(parse_active_window("workspace>>2"), None);
+    }
+
+    #[test]
+    fn passthrough_follows_focus_and_defaults_to_off() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.passthrough.matches("kodi"));
+        assert!(!config.passthrough.matches(""));
+        let config: Config =
+            serde_json::from_str(r#"{"passthrough":{"classes":["kodi"]}}"#).unwrap();
+        assert!(config.passthrough.matches("Kodi"));
+        assert!(!config.passthrough.matches("mpv"));
+
+        let mut mode = ModeState::default();
+        assert!(mode.desktop_enabled());
+        assert!(mode.set_passthrough(true));
+        assert!(!mode.desktop_enabled());
+        assert!(!mode.set_passthrough(true));
+        assert!(mode.set_passthrough(false));
+        assert!(mode.desktop_enabled());
+    }
+
+    #[test]
+    fn manual_toggle_overrides_passthrough_until_focus_leaves() {
+        let mut mode = ModeState::default();
+        mode.set_passthrough(true);
+        mode.toggle();
+        assert!(mode.desktop_enabled());
+        mode.toggle();
+        assert!(!mode.desktop_enabled());
+        mode.toggle();
+        mode.set_passthrough(false);
+        mode.set_passthrough(true);
+        assert!(!mode.desktop_enabled(), "override não sobrevive ao foco");
+    }
+
+    #[test]
+    fn manual_game_mode_survives_focus_changes() {
+        let mut mode = ModeState::default();
+        mode.toggle();
+        mode.set_passthrough(true);
+        mode.set_passthrough(false);
+        assert!(!mode.desktop_enabled());
+        mode.toggle();
+        assert!(mode.desktop_enabled());
+    }
+
+    #[test]
+    fn type_text_chord_compiles_names_and_secret_source() {
+        let config: Config = serde_json::from_str(
+            r#"{"chords":{"type_text":{"bitwarden":{
+                "buttons":["lb","rb","r3"],
+                "secret_service":"rn-pad","secret_item":"bitwarden"}}}}"#,
+        )
+        .unwrap();
+        let chords = compile_chords(&config);
+        assert_eq!(chords.type_text_chords.len(), 1);
+        let tc = &chords.type_text_chords[0];
+        assert_eq!(tc.name, "bitwarden");
+        // LB=310 (BTN_TL), RB=311 (BTN_TR), R3=318 (BTN_THUMBR).
+        assert_eq!(tc.codes, vec![310, 311, 318]);
+        assert!(matches!(
+            &tc.source,
+            SecretSource::SecretTool { service, item }
+                if service == "rn-pad" && item == "bitwarden"
+        ));
+        assert!(chords.secret_env_names().is_empty());
+    }
+
+    #[test]
+    fn type_text_chord_requires_exactly_one_source() {
+        for json in [
+            // nenhum fonte
+            r#"{"chords":{"type_text":{"x":{"buttons":[304]}}}}"#,
+            // env + secret ao mesmo tempo
+            r#"{"chords":{"type_text":{"x":{"buttons":[304],"env":"FOO","secret_service":"s","secret_item":"i"}}}}"#,
+            // secret_service sem item
+            r#"{"chords":{"type_text":{"x":{"buttons":[304],"secret_service":"s"}}}}"#,
+        ] {
+            let config: Config = serde_json::from_str(json).unwrap();
+            assert!(
+                compile_chords(&config).type_text_chords.is_empty(),
+                "deveria desabilitar: {json}"
+            );
+        }
+        // env sozinho compila e entra na lista de scrub.
+        let config: Config = serde_json::from_str(
+            r#"{"chords":{"type_text":{"x":{"buttons":[304],"env":"RN_PAD_TEST_SECRET"}}}}"#,
+        )
+        .unwrap();
+        let chords = compile_chords(&config);
+        assert_eq!(chords.type_text_chords.len(), 1);
+        assert_eq!(chords.secret_env_names(), vec!["RN_PAD_TEST_SECRET"]);
+    }
+
+    #[test]
+    fn env_secret_source_resolves_without_leaking_names() {
+        let source = SecretSource::Env("RN_PAD_TEST_SECRET_RESOLVE".to_string());
+        std::env::remove_var("RN_PAD_TEST_SECRET_RESOLVE");
+        assert_eq!(source.resolve(), None);
+        assert!(!source.is_available());
+        std::env::set_var("RN_PAD_TEST_SECRET_RESOLVE", "dummy-value");
+        assert_eq!(source.resolve().as_deref(), Some("dummy-value"));
+        assert!(source.is_available());
+        std::env::remove_var("RN_PAD_TEST_SECRET_RESOLVE");
+        // A descrição menciona a variável, nunca o valor.
+        assert!(source.describe().contains("RN_PAD_TEST_SECRET_RESOLVE"));
     }
 }

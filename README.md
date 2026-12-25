@@ -21,6 +21,16 @@ depois (GPUI, separada do daemon).
     comando externo via `setsid`). Ex.: `tv_switch`/`tv_off` disparam o script
     `rn-pad-tv` (Dotfiles), que faz troca de display e energia da TV; o daemon
     não conhece TV, modos ou resolução.
+  - Chords `type_text` nomeados (`chords.type_text`: botões simultâneos ->
+    digita um segredo no campo focado, caractere a caractere pelo teclado
+    virtual). O segredo nunca fica no config nem em arquivo: a fonte é o
+    cofre da sessão (GNOME Keyring via `secret-tool lookup`, item
+    `secret_service`/`secret_item`) ou — só para teste/fallback — uma
+    variável de ambiente do próprio daemon (`env`, removida de todos os
+    processos filhos que ele dispara). Ignorado no modo jogo, como os
+    chords `exec`. Ex.: `bitwarden` = `LB + RB + R3` digita a senha-mestra
+    do Bitwarden; gravar a senha uma única vez com o helper dos Dotfiles
+    `rn-pad-bitwarden-set` (prompt oculto no terminal, nunca via agente).
 - TV/display: script externo `rn-pad-tv` (Dotfiles `config/local/bin/`),
   acionado pelos chords `exec` e usável na linha de comando
   (`toggle|tv|monitor|on|off|power|pair`). Modos/scale/bitdepth são do
@@ -145,7 +155,20 @@ Mapeamento desktop atual:
 
 Chords (pensados para uma mão, lado direito):
 - `toggle_game` = `M1 + R3` = `[319, 318]`: liga/desliga modo jogo (desliga
-  todos os atalhos de desktop enquanto ativo).
+  todos os atalhos de desktop enquanto ativo). É o único chord que funciona
+  no modo jogo (para sair dele).
+  Com um app de `passthrough` em foco, religa os atalhos de desktop só até o
+  foco sair dele.
+- `passthrough` (config): `classes` lista janelas do Hyprland que leem o
+  controle sozinhas (ex.: `kodi`). Com uma delas em foco os atalhos de desktop
+  ficam desligados, exceto os chords `exec` listados em `allow_exec`; ao focar
+  outra janela (ex.: o mpv aberto pelo Kodi) eles voltam sozinhos.
+- `type_text.bitwarden` = `LB + RB + R3` = `[310, 311, 318]`: digita a
+  senha-mestra do Bitwarden (item `bitwarden` do serviço `rn-pad` no GNOME
+  Keyring; ver `rn-pad-bitwarden-set` nos Dotfiles). Só no modo desktop e
+  só com o controle conectado; com o teclado virtual aberto o chord não
+  dispara (os atalhos do OSK têm precedência). Caracteres fora do mapa
+  US (`char_to_key`) são ignorados, sem logar o conteúdo.
 - Chords `exec` (genéricos, `chords.exec` no config; ignorados no modo
   jogo): `tv_switch` = `M3 + R3` = `[705, 318]` -> `rn-pad-tv toggle`;
   `tv_off` = `M2 + L3` = `[704, 317]` -> `rn-pad-tv off`;
