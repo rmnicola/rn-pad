@@ -190,3 +190,20 @@ O analógico direito em DInput usa `ABS_Z`/`ABS_RZ`; os gatilhos são
 `BTN_TL2`/`BTN_TR2` (e/ou `ABS_BRAKE`/`ABS_GAS`), e o daemon mantém as
 interfaces `hidraw` do controle abertas para o firmware continuar entregando os
 eventos.
+
+## Filtro de entrada fantasma
+
+O dongle do Vader 4 pode mandar botões que ninguém apertou quando perde o sinal.
+O filtro (`crates/rn-pad-daemon/src/filter.rs`) só afeta os atalhos do rn-pad: o
+daemon não captura o controle, então os jogos recebem tudo.
+
+- Descarta: mais de 3 botões segurados juntos, ou 3 botões diferentes em até
+  20 ms (os atalhos configurados são exceção). Os atalhos voltam após 1 s com o
+  controle parado. Repetir o mesmo botão nunca conta.
+- Ao reconectar, ignora tudo até o controle ficar 500 ms parado.
+- Botões com ação `exec` (ex.: Home) precisam ser segurados por 400 ms.
+- Botões agem 50 ms depois do toque, para a rajada cair inteira; os analógicos
+  não têm atraso.
+
+O `daemon.log` tem horário e grava os últimos botões, com a idade em ms, a cada
+rajada ou queda (exceto com o teclado virtual aberto).

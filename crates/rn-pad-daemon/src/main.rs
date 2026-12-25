@@ -1,3 +1,5 @@
+mod filter;
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use evdev::uinput::VirtualDevice;
@@ -18,6 +20,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// stderr goes to a plain file, so every line carries its own time.
+macro_rules! log {
+    ($($arg:tt)*) => {
+        eprintln!(
+            "{} rn-pad: {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            format_args!($($arg)*)
+        )
+    };
+}
+
+/// Buttons that launch a program must be held this long.
+const EXEC_BUTTON_HOLD: Duration = Duration::from_millis(400);
+
 const AXIS_X: u16 = 0;
 const AXIS_Y: u16 = 1;
 const AXIS_Z: u16 = 2;
@@ -33,6 +49,7 @@ const CHORD_ACTION_GRACE: Duration = Duration::from_millis(80);
 #[derive(Parser, Debug)]
 #[command(
     name = "rn-pad",
+    version,
     about = "RN-pad controller daemon and TV/display helper"
 )]
 struct Cli {
@@ -56,7 +73,7 @@ enum Command {
 
 fn main() {
     if let Err(err) = real_main() {
-        eprintln!("rn-pad: {err:#}");
+        log!("{err:#}");
         std::process::exit(1);
     }
 }
@@ -468,7 +485,7 @@ fn compile_chord(specs: &[ButtonSpec], label: &str) -> Option<Vec<u16>> {
         match button_spec_code(spec) {
             Some(code) => codes.push(code),
             None => {
-                eprintln!("rn-pad: chord `{label}` desabilitado: botao nao reconhecido: {spec:?}");
+                log!("chord `{label}` desabilitado: botao nao reconhecido: {spec:?}");
                 return None;
             }
         }
@@ -480,7 +497,7 @@ fn compile_chords(config: &Config) -> CompiledChords {
     let mut exec_chords = Vec::new();
     for (name, chord) in &config.chords.exec {
         if chord.command.is_empty() {
-            eprintln!("rn-pad: chord exec `{name}` sem comando; ignorado");
+            log!("chord exec `{name}` sem comando; ignorado");
             continue;
         }
         if let Some(codes) = compile_chord(&chord.buttons, name) {
@@ -506,8 +523,8 @@ fn compile_chords(config: &Config) -> CompiledChords {
                 })
             }
             _ => {
-                eprintln!(
-                    "rn-pad: chord type_text `{name}` desabilitado: defina `env` OU `secret_service`+`secret_item`"
+                log!(
+                    "chord type_text `{name}` desabilitado: defina `env` OU `secret_service`+`secret_item`"
                 );
                 None
             }
@@ -522,10 +539,9 @@ fn compile_chords(config: &Config) -> CompiledChords {
     }
     let mut hold_chords = Vec::new();
     for (name, chord) in &config.chords.hold {
-        let keys: Option<Vec<KeyCode>> =
-            chord.keys.iter().map(|k| key_code_from_name(k)).collect();
+        let keys: Option<Vec<KeyCode>> = chord.keys.iter().map(|k| key_code_from_name(k)).collect();
         let Some(keys) = keys.filter(|keys| !keys.is_empty()) else {
-            eprintln!("rn-pad: chord hold `{name}` desabilitado: teclas inválidas");
+            log!("chord hold `{name}` desabilitado: teclas inválidas");
             continue;
         };
         if let Some(codes) = compile_chord(&chord.buttons, name) {
@@ -703,7 +719,7 @@ fn focus_thread(tx: Sender<Msg>, scrub_env: Vec<String>) {
         std::env::var_os("XDG_RUNTIME_DIR"),
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"),
     ) else {
-        eprintln!("rn-pad: sem sessão Hyprland no ambiente; passthrough por foco desligado");
+        log!("sem sessão Hyprland no ambiente; passthrough por foco desligado");
         return;
     };
     let path = PathBuf::from(runtime)
@@ -1127,9 +1143,9 @@ impl Runtime {
             if self.keyboard.active {
                 self.exit_keyboard_mode();
             }
-            eprintln!("rn-pad: foco em `{class}` — controle entregue ao app");
+            log!("foco em `{class}` — controle entregue ao app");
         } else {
-            eprintln!("rn-pad: foco saiu do app — atalhos de desktop de volta");
+            log!("foco saiu do app — atalhos de desktop de volta");
         }
     }
 
@@ -1146,6 +1162,33 @@ impl Runtime {
             self.release_hold(i);
         }
         self.mouse_accum = (0.0, 0.0);
+    }
+
+    /// Forget everything the pad was doing, sticks included: a stick left
+    /// deflected when the link drops would keep scrolling or moving the mouse.
+    fn reset_inputs(&mut self) {
+        self.stop_all_actions();
+        self.active_inputs.clear();
+        self.axes.clear();
+        self.toggle_game_was = false;
+        self.exec_chord_was.fill(false);
+        self.type_text_was.fill(false);
+        self.hold_was.fill(false);
+        self.rt_key_down = false;
+        self.rt_axis_down = false;
+        self.clear_rt_suppression();
+        if self.keyboard.trigger_shift || self.keyboard.trigger_symbols {
+            self.keyboard.trigger_shift = false;
+            self.keyboard.trigger_symbols = false;
+            self.write_osk_state();
+        }
+    }
+
+    fn log_recent_buttons(&self, filter: &filter::GhostFilter, now: Instant) {
+        // With the on-screen keyboard open the buttons spell what was typed.
+        if !self.keyboard.active {
+            log!("últimos botões: {}", filter.history(now));
+        }
     }
 
     fn release_hold(&mut self, i: usize) {
@@ -1189,8 +1232,9 @@ impl Runtime {
                 let _ = self.output.mouse_wheel(*up);
             }
             CompiledAction::Exec { command } => {
+                log!("botão exec -> {}", command.join(" "));
                 if let Err(err) = self.spawn_detached_scrubbed(command) {
-                    eprintln!("rn-pad: falha ao executar `{}`: {err:#}", command.join(" "));
+                    log!("falha ao executar `{}`: {err:#}", command.join(" "));
                 }
             }
             _ => {}
@@ -1318,7 +1362,7 @@ impl Runtime {
             if self.exec_chord_allowed(&name) {
                 self.on_exec_chord(&name, &command);
             } else {
-                eprintln!("rn-pad: chord exec `{name}` ignorado no modo jogo");
+                log!("chord exec `{name}` ignorado no modo jogo");
             }
         }
         for i in 0..self.chords.hold_chords.len() {
@@ -1327,7 +1371,7 @@ impl Runtime {
             if all && !self.hold_was[i] {
                 fired = true;
                 if self.desktop_enabled() {
-                    eprintln!("rn-pad: chord hold `{}`", hc.name);
+                    log!("chord hold `{}`", hc.name);
                     let _ = self.output.key_chord(&hc.keys, true);
                     self.hold_down[i] = true;
                 }
@@ -1350,7 +1394,7 @@ impl Runtime {
             if self.desktop_enabled() {
                 self.on_type_text_chord(&name, &source);
             } else {
-                eprintln!("rn-pad: chord type_text `{name}` ignorado no modo jogo");
+                log!("chord type_text `{name}` ignorado no modo jogo");
             }
         }
         fired
@@ -1358,13 +1402,13 @@ impl Runtime {
 
     fn on_type_text_chord(&mut self, name: &str, source: &SecretSource) {
         let Some(secret) = source.resolve() else {
-            eprintln!(
-                "rn-pad: chord type_text `{name}`: segredo indisponível ({})",
+            log!(
+                "chord type_text `{name}`: segredo indisponível ({})",
                 source.describe()
             );
             return;
         };
-        eprintln!("rn-pad: chord type_text `{name}`: digitando segredo");
+        log!("chord type_text `{name}`: digitando segredo");
         self.type_secret(&secret);
     }
 
@@ -1383,7 +1427,7 @@ impl Runtime {
             }
         }
         if skipped > 0 {
-            eprintln!("rn-pad: type_text: {skipped} caractere(s) sem mapeamento ignorado(s)");
+            log!("type_text: {skipped} caractere(s) sem mapeamento ignorado(s)");
         }
     }
 
@@ -1391,16 +1435,16 @@ impl Runtime {
         self.mode.toggle();
         self.stop_all_actions();
         if !self.desktop_enabled() {
-            eprintln!("rn-pad: modo jogo ATIVADO — atalhos de desktop desligados");
+            log!("modo jogo ATIVADO — atalhos de desktop desligados");
         } else {
-            eprintln!("rn-pad: modo jogo DESATIVADO — atalhos de desktop religados");
+            log!("modo jogo DESATIVADO — atalhos de desktop religados");
         }
     }
 
     fn on_exec_chord(&mut self, name: &str, command: &[String]) {
-        eprintln!("rn-pad: chord exec `{name}` -> {}", command.join(" "));
+        log!("chord exec `{name}` -> {}", command.join(" "));
         if let Err(err) = self.spawn_detached_scrubbed(command) {
-            eprintln!("rn-pad: falha no chord exec `{name}`: {err:#}");
+            log!("falha no chord exec `{name}`: {err:#}");
         }
     }
 
@@ -1430,8 +1474,8 @@ impl Runtime {
         }
         let path = default_osk_config_path();
         if !path.exists() {
-            eprintln!(
-                "rn-pad: config do teclado virtual não encontrada em {}",
+            log!(
+                "config do teclado virtual não encontrada em {}",
                 path.display()
             );
             return;
@@ -1447,7 +1491,7 @@ impl Runtime {
         }
         match osk_cmd.spawn() {
             Ok(child) => self.keyboard.osk_child = Some(child),
-            Err(err) => eprintln!("rn-pad: falha ao abrir teclado virtual (qs): {err}"),
+            Err(err) => log!("falha ao abrir teclado virtual (qs): {err}"),
         }
     }
 
@@ -1466,7 +1510,7 @@ impl Runtime {
         self.keyboard.trigger_symbols = false;
         self.write_osk_state();
         self.spawn_osk();
-        eprintln!("rn-pad: teclado virtual ABERTO (A seleciona, Y espaço, X backspace, RT enter, LB símbolos, RB caps, LT shift, L3 ou B fecha, d-pad navega)");
+        log!("teclado virtual ABERTO (A seleciona, Y espaço, X backspace, RT enter, LB símbolos, RB caps, LT shift, L3 ou B fecha, d-pad navega)");
     }
 
     fn exit_keyboard_mode(&mut self) {
@@ -1479,7 +1523,7 @@ impl Runtime {
             let _ = child.kill();
             let _ = child.wait();
         }
-        eprintln!("rn-pad: teclado virtual fechado");
+        log!("teclado virtual fechado");
     }
 
     fn move_osk(&mut self, dx: i32, dy: i32) {
@@ -1617,7 +1661,7 @@ impl Runtime {
             return;
         };
         let target = workspace_target(id, delta, self.workspace_count.max(1) as i64);
-        eprintln!("rn-pad: workspace {id} -> {target}");
+        log!("workspace {id} -> {target}");
         let mut dispatch = ProcessCommand::new("hyprctl");
         dispatch.args([
             "dispatch",
@@ -1947,6 +1991,22 @@ fn run_daemon(config: Config) -> Result<()> {
     let actions = compile_actions(&config)?;
     let chords = compile_chords(&config);
     let output = VirtualOutput::new(&actions.keyboard_keys)?;
+    let shortcuts: Vec<HashSet<u16>> = chords
+        .toggle_game
+        .iter()
+        .chain(chords.exec_chords.iter().map(|c| &c.codes))
+        .chain(chords.type_text_chords.iter().map(|c| &c.codes))
+        .chain(chords.hold_chords.iter().map(|c| &c.codes))
+        .map(|codes| codes.iter().copied().collect())
+        .collect();
+    let exec_buttons: HashSet<u16> = actions
+        .input_actions
+        .iter()
+        .filter(|(_, action)| matches!(action, CompiledAction::Exec { .. }))
+        .map(|(code, _)| *code)
+        .collect();
+    let mut filter =
+        filter::GhostFilter::new(Instant::now(), exec_buttons, EXEC_BUTTON_HOLD, shortcuts);
     let mut runtime = Runtime::new(&config, output, actions, chords);
 
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
@@ -1963,8 +2023,8 @@ fn run_daemon(config: Config) -> Result<()> {
         thread::spawn(move || focus_thread(tx, scrub_env));
     }
 
-    eprintln!(
-        "rn-pad: daemon iniciado; procurando controle contendo `{}`",
+    log!(
+        "daemon iniciado; procurando controle contendo `{}`",
         config.controller.name_contains,
     );
 
@@ -1974,15 +2034,29 @@ fn run_daemon(config: Config) -> Result<()> {
         let now = Instant::now();
         let timeout = next_tick.saturating_duration_since(now);
         match rx.recv_timeout(timeout) {
-            Ok(Msg::Event(raw)) => runtime.handle_raw(raw),
+            Ok(Msg::Event(raw)) => {
+                let now = Instant::now();
+                match filter.push(now, raw) {
+                    filter::Verdict::Now => runtime.handle_raw(raw),
+                    filter::Verdict::Wait => {}
+                    filter::Verdict::Ghost => {
+                        runtime.reset_inputs();
+                        log!("rajada fantasma descartada; atalhos bloqueados até o controle ficar parado");
+                        runtime.log_recent_buttons(&filter, now);
+                    }
+                }
+            }
             Ok(Msg::Focus(class)) => runtime.on_focus(&class),
             Ok(Msg::ControllerConnected(name)) => {
-                eprintln!("rn-pad: controle conectado: {name}");
+                filter.restart(Instant::now());
+                log!("controle conectado: {name}");
             }
             Ok(Msg::ControllerLost(reason)) => {
-                runtime.stop_all_actions();
-                runtime.active_inputs.clear();
-                eprintln!("rn-pad: controle desconectado/erro: {reason}");
+                let now = Instant::now();
+                runtime.log_recent_buttons(&filter, now);
+                runtime.reset_inputs();
+                filter.restart(now);
+                log!("controle desconectado/erro: {reason}");
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1990,6 +2064,9 @@ fn run_daemon(config: Config) -> Result<()> {
             }
         }
         let now = Instant::now();
+        for raw in filter.due(now) {
+            runtime.handle_raw(raw);
+        }
         if now >= next_tick {
             runtime.tick();
             next_tick = now + TICK_INTERVAL;
