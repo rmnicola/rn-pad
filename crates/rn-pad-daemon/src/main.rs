@@ -17,7 +17,9 @@ use rn_pad_core::keys::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,6 +180,9 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
         );
     } else {
         println!("ponte rumble: desligada (perfil {})", config.controller.profile);
+    }
+    if !chords.rumble_adjust_codes.is_empty() {
+        println!("chord rumble: segurar os botões de ajuste + analógico esquerdo ↑/↓ (0–100% de 20 em 20)");
     }
     match VirtualOutput::new(&actions.keyboard_keys) {
         Ok(_) => println!("uinput: ok"),
@@ -430,6 +435,9 @@ struct CompiledChords {
     exec_chords: Vec<CompiledExecChord>,
     type_text_chords: Vec<CompiledTypeTextChord>,
     hold_chords: Vec<CompiledHoldChord>,
+    /// Botões segurados juntos para ajustar o rumble com o analógico
+    /// esquerdo ↑/↓ (vazio = desligado).
+    rumble_adjust_codes: Vec<u16>,
 }
 
 impl CompiledChords {
@@ -562,11 +570,14 @@ fn compile_chords(config: &Config) -> CompiledChords {
             });
         }
     }
+    let rumble_adjust_codes =
+        compile_chord(&config.chords.rumble_adjust, "rumble_adjust").unwrap_or_default();
     CompiledChords {
         toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
         exec_chords,
         type_text_chords,
         hold_chords,
+        rumble_adjust_codes,
     }
 }
 
@@ -836,7 +847,8 @@ fn controller_thread(
     tx: Sender<Msg>,
     name_contains: String,
     rumble_bridge: bool,
-    rumble_scale: u32,
+    rumble_scale: Arc<AtomicU32>,
+    rumble_force: rumble::ForcePulse,
 ) {
     loop {
         match find_controller(&name_contains) {
@@ -850,12 +862,17 @@ fn controller_thread(
                 let mut bridge: Option<rumble::BridgeHandle> = None;
                 if rumble_bridge {
                     match rumble::find_if2_hidraw() {
-                        Some(if2) => match rumble::start(&dev, &if2, rumble_scale) {
+                        Some(if2) => match rumble::start(
+                            &dev,
+                            &if2,
+                            Arc::clone(&rumble_scale),
+                            Arc::clone(&rumble_force),
+                        ) {
                             Ok(handle) => match dev.grab() {
                                 Ok(()) => {
                                     log!(
                                         "ponte rumble ativa (escala {}%): pad virtual com FF -> {}",
-                                        rumble_scale,
+                                        rumble_scale.load(Ordering::Relaxed),
                                         if2.display()
                                     );
                                     bridge = Some(handle);
@@ -1131,6 +1148,12 @@ struct Runtime {
     hold_was: Vec<bool>,
     /// Hold chords whose keys are down right now.
     hold_down: Vec<bool>,
+    /// Escala corrente da ponte de rumble (compartilhada com a ponte;
+    /// o chord de ajuste a muda em jogo, sem tocar no config).
+    rumble_scale: Arc<AtomicU32>,
+    rumble_force: rumble::ForcePulse,
+    rumble_up_was: bool,
+    rumble_down_was: bool,
     secret_env_names: Vec<String>,
     rt_suppress_until: Option<Instant>,
     rt_key_down: bool,
@@ -1149,6 +1172,8 @@ impl Runtime {
         output: VirtualOutput,
         actions: CompiledActions,
         chords: CompiledChords,
+        rumble_scale: Arc<AtomicU32>,
+        rumble_force: rumble::ForcePulse,
     ) -> Self {
         let mut chord_codes = HashSet::new();
         if let Some(codes) = &chords.toggle_game {
@@ -1163,6 +1188,7 @@ impl Runtime {
         for hc in &chords.hold_chords {
             chord_codes.extend(hc.codes.iter().copied());
         }
+        chord_codes.extend(chords.rumble_adjust_codes.iter().copied());
         let hold_count = chords.hold_chords.len();
         let exec_count = chords.exec_chords.len();
         let type_text_count = chords.type_text_chords.len();
@@ -1184,6 +1210,10 @@ impl Runtime {
             type_text_was: vec![false; type_text_count],
             hold_was: vec![false; hold_count],
             hold_down: vec![false; hold_count],
+            rumble_scale,
+            rumble_force,
+            rumble_up_was: false,
+            rumble_down_was: false,
             secret_env_names,
             rt_suppress_until: None,
             rt_key_down: false,
@@ -1199,6 +1229,58 @@ impl Runtime {
 
     fn desktop_enabled(&self) -> bool {
         self.mode.desktop_enabled()
+    }
+
+    fn rumble_paddle_held(&self) -> bool {
+        !self.chords.rumble_adjust_codes.is_empty()
+            && self
+                .chords
+                .rumble_adjust_codes
+                .iter()
+                .all(|c| self.active_inputs.contains(c))
+    }
+
+    /// Sobe/desce um nível da escala do rumble e confirma com um pulso de
+    /// vibração na intensidade nova (400 ms, os dois motores).
+    fn on_rumble_step(&mut self, up: bool) {
+        let current = self.rumble_scale.load(Ordering::Relaxed);
+        let next = rumble::step_rumble_scale(current, up);
+        self.rumble_scale.store(next, Ordering::Relaxed);
+        let byte = (next.min(100) * 255 / 100) as u8;
+        if let Ok(mut force) = self.rumble_force.lock() {
+            *force = Some((
+                byte,
+                byte,
+                Instant::now() + Duration::from_millis(400),
+            ));
+        }
+        log!("rumble: escala {next}%");
+    }
+
+    /// Ajuste em jogo: com o botão de ajuste segurado, empurrar o analógico
+    /// esquerdo para cima/baixo muda a escala um nível por empurrão. Roda
+    /// em qualquer modo (como o toggle_game); o ↑/↓ não dispara ação de
+    /// desktop enquanto o botão estiver segurado.
+    fn tick_rumble_adjust(&mut self) {
+        if !self.rumble_paddle_held() {
+            self.rumble_up_was = false;
+            self.rumble_down_was = false;
+            return;
+        }
+        let deadzone = self.actions.left_deadzone.unwrap_or(0.45);
+        let y = self.axis_norm(AXIS_Y);
+        let up_now = y < -deadzone;
+        let down_now = y > deadzone;
+        if up_now && !self.rumble_up_was {
+            self.on_rumble_step(true);
+        }
+        if down_now && !self.rumble_down_was {
+            self.on_rumble_step(false);
+        }
+        self.rumble_up_was = up_now;
+        self.rumble_down_was = down_now;
+        self.set_input_state(STICK_LEFT_UP, false);
+        self.set_input_state(STICK_LEFT_DOWN, false);
     }
 
     fn exec_chord_allowed(&self, name: &str) -> bool {
@@ -1253,6 +1335,8 @@ impl Runtime {
         self.exec_chord_was.fill(false);
         self.type_text_was.fill(false);
         self.hold_was.fill(false);
+        self.rumble_up_was = false;
+        self.rumble_down_was = false;
         self.rt_key_down = false;
         self.rt_axis_down = false;
         self.clear_rt_suppression();
@@ -1983,6 +2067,10 @@ impl Runtime {
             }
         }
 
+        // Ajuste de rumble em jogo: antes do gate de desktop, para valer no
+        // modo jogo e no passthrough também.
+        self.tick_rumble_adjust();
+
         if !self.desktop_enabled() {
             return;
         }
@@ -1991,8 +2079,9 @@ impl Runtime {
         if let Some(deadzone) = self.actions.left_deadzone {
             let x = self.axis_norm(AXIS_X);
             let y = self.axis_norm(AXIS_Y);
-            self.set_input_state(STICK_LEFT_UP, y < -deadzone);
-            self.set_input_state(STICK_LEFT_DOWN, y > deadzone);
+            let adjusting = self.rumble_paddle_held();
+            self.set_input_state(STICK_LEFT_UP, !adjusting && y < -deadzone);
+            self.set_input_state(STICK_LEFT_DOWN, !adjusting && y > deadzone);
             self.set_input_state(STICK_LEFT_LEFT, x < -deadzone);
             self.set_input_state(STICK_LEFT_RIGHT, x > deadzone);
         }
@@ -2070,7 +2159,7 @@ fn run_daemon(config: Config) -> Result<()> {
     let actions = compile_actions(&config)?;
     let chords = compile_chords(&config);
     let output = VirtualOutput::new(&actions.keyboard_keys)?;
-    let shortcuts: Vec<HashSet<u16>> = chords
+    let mut shortcuts: Vec<HashSet<u16>> = chords
         .toggle_game
         .iter()
         .chain(chords.exec_chords.iter().map(|c| &c.codes))
@@ -2078,6 +2167,9 @@ fn run_daemon(config: Config) -> Result<()> {
         .chain(chords.hold_chords.iter().map(|c| &c.codes))
         .map(|codes| codes.iter().copied().collect())
         .collect();
+    if !chords.rumble_adjust_codes.is_empty() {
+        shortcuts.push(chords.rumble_adjust_codes.iter().copied().collect());
+    }
     let exec_buttons: HashSet<u16> = actions
         .input_actions
         .iter()
@@ -2086,7 +2178,16 @@ fn run_daemon(config: Config) -> Result<()> {
         .collect();
     let mut filter =
         filter::GhostFilter::new(Instant::now(), exec_buttons, EXEC_BUTTON_HOLD, shortcuts);
-    let mut runtime = Runtime::new(&config, output, actions, chords);
+    let rumble_scale = Arc::new(AtomicU32::new(config.controller.rumble_scale.min(100)));
+    let rumble_force: rumble::ForcePulse = Arc::new(Mutex::new(None));
+    let mut runtime = Runtime::new(
+        &config,
+        output,
+        actions,
+        chords,
+        Arc::clone(&rumble_scale),
+        Arc::clone(&rumble_force),
+    );
 
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
     thread::spawn(hidraw_keepalive_thread);
@@ -2097,8 +2198,17 @@ fn run_daemon(config: Config) -> Result<()> {
         if config.controller.rumble_bridge && !config.controller.is_dinput() {
             log!("ponte rumble ignorada: só vale para o perfil dinput");
         }
-        let rumble_scale = config.controller.rumble_scale.min(100);
-        thread::spawn(move || controller_thread(tx, name_contains, rumble_bridge, rumble_scale));
+        let thread_rumble_scale = Arc::clone(&rumble_scale);
+        let thread_rumble_force = Arc::clone(&rumble_force);
+        thread::spawn(move || {
+            controller_thread(
+                tx,
+                name_contains,
+                rumble_bridge,
+                thread_rumble_scale,
+                thread_rumble_force,
+            )
+        });
     }
 
     if !config.passthrough.classes.is_empty() {
@@ -2236,7 +2346,14 @@ mod tests {
         .unwrap();
         let actions = compile_actions(&config).unwrap();
         let output = VirtualOutput::new(&actions.keyboard_keys).unwrap();
-        let mut rt = Runtime::new(&config, output, actions, compile_chords(&config));
+        let mut rt = Runtime::new(
+            &config,
+            output,
+            actions,
+            compile_chords(&config),
+            Arc::new(AtomicU32::new(100)),
+            Arc::new(Mutex::new(None)),
+        );
         let mut press = |rt: &mut Runtime, codes: &[u16], down: bool| {
             for code in codes {
                 rt.set_input_state(*code, down);

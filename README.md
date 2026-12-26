@@ -21,7 +21,12 @@ depois (GPUI, separada do daemon).
     na hidraw da interface 2, com refresh de 15 ms enquanto toca.
     `controller.rumble_scale` (0–100, padrão 100) reduz a força de todos os
     motores de uma vez — útil para jogos que só têm liga/desliga para a vibração
-    (ex.: GTA V) e mandam magnitude alta até em eventos fracos. Se a ponte
+    (ex.: GTA V) e mandam magnitude alta até em eventos fracos. Em jogo, segurar
+    os botões de `chords.rumble_adjust` (ex.: `["m3", "m4"]` — dois paddles, para
+    o acesso ser só deliberado) e empurrar o analógico esquerdo para ↑/↓ muda a
+    escala de 20 em 20% (0–100), com um pulso de vibração confirmando cada nível
+    (em 0, o silêncio confirma); vale em qualquer modo e não é gravado — o restart
+    do serviço volta ao `rumble_scale` do config. Se a ponte
     falhar ao subir, o daemon segue sem ela (físico direto, sem vibração). Com o
     Steam Input ativo, confirme que o driver Flydigi do Steam (via hidraw) não
     duplica a vibração; se duplicar, desligue a flag para os jogos Steam.

@@ -228,6 +228,15 @@ pub struct ChordsConfig {
     /// Named chords that hold keys down for as long as the buttons are held.
     #[serde(default)]
     pub hold: BTreeMap<String, HoldChord>,
+    /// Botões (nomes lógicos, ex.: `["m3", "m4"]`) segurados juntos ao
+    /// analógico esquerdo ↑/↓ para ajustar a escala do rumble da ponte em
+    /// jogo (0–100% de 20 em 20, com pulso de vibração no novo nível; em 0 o
+    /// silêncio é a confirmação). Dois paddles de propósito: acesso só
+    /// deliberado, nunca acidental em jogo. Vale em qualquer modo, como o
+    /// `toggle_game`; não é gravado no config (volta ao `rumble_scale` no
+    /// restart). Lista vazia = desligado.
+    #[serde(default)]
+    pub rumble_adjust: Vec<ButtonSpec>,
 }
 
 /// Holds `keys` (names as in `Action::Key`) while every button is held, such

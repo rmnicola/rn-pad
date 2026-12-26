@@ -180,6 +180,10 @@
       319,
       318
     ],
+    "rumble_adjust": [
+      "m3",
+      "m4"
+    ],
     "exec": {
       "tv_switch": {
         "buttons": [

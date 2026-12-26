@@ -21,11 +21,39 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Pulso forçado de confirmação (motores + até quando vale), compartilhado
+/// entre o Runtime (chord de ajuste) e a thread de FF da ponte: enquanto
+/// ativo, ele substitui os efeitos na saída dos motores.
+pub type ForcePulse = Arc<Mutex<Option<(u8, u8, Instant)>>>;
+
+/// Níveis do ajuste em jogo pelo chord (0–100% de 20 em 20; em 0 a ponte
+/// não vibra — o silêncio confirma o nível).
+pub const RUMBLE_LEVELS: [u32; 6] = [0, 20, 40, 60, 80, 100];
+
+/// Próximo nível ao subir/descer a partir de `current` (fora da grade, sobe
+/// para o primeiro nível acima; satura nas pontas).
+pub fn step_rumble_scale(current: u32, up: bool) -> u32 {
+    if up {
+        RUMBLE_LEVELS
+            .iter()
+            .copied()
+            .find(|l| *l > current)
+            .unwrap_or(100)
+    } else {
+        RUMBLE_LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|l| *l < current)
+            .unwrap_or(0)
+    }
+}
 
 fn log_rumble(msg: String) {
     eprintln!(
@@ -129,7 +157,12 @@ impl BridgeHandle {
 /// Cria o pad virtual com FF e sobe as threads da ponte. O chamador deve dar
 /// grab no evdev físico logo depois; ao soltar o handle, o canal fecha, as
 /// threads encerram, os motores são zerados e o device virtual some.
-pub fn start(physical: &Device, hidraw_if2: &Path, scale_percent: u32) -> Result<BridgeHandle> {
+pub fn start(
+    physical: &Device,
+    hidraw_if2: &Path,
+    scale: Arc<AtomicU32>,
+    force: ForcePulse,
+) -> Result<BridgeHandle> {
     let name = physical
         .name()
         .unwrap_or("Flydigi Flydigi VADER4")
@@ -223,7 +256,7 @@ pub fn start(physical: &Device, hidraw_if2: &Path, scale_percent: u32) -> Result
     {
         let motors = Arc::clone(&motors);
         let done = Arc::clone(&done);
-        thread::spawn(move || ff_loop(vdev, rx, motors, done, scale_percent));
+        thread::spawn(move || ff_loop(vdev, rx, motors, done, scale, force));
     }
     {
         let motors = Arc::clone(&motors);
@@ -238,7 +271,8 @@ fn ff_loop(
     rx: Receiver<Vec<InputEvent>>,
     motors: Arc<Mutex<(u8, u8)>>,
     done: Arc<AtomicBool>,
-    scale_percent: u32,
+    scale: Arc<AtomicU32>,
+    force: ForcePulse,
 ) {
     let mut effects: HashMap<i16, StoredEffect> = HashMap::new();
     loop {
@@ -328,12 +362,20 @@ fn ff_loop(
         }
 
         let now = Instant::now();
-        let current = combine(
-            effects
-                .values()
-                .map(|e| (e.strong, e.weak, e.is_active(now))),
-            scale_percent,
-        );
+        let forced = force
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(_, _, until)| *until > now)
+            .map(|(left, right, _)| (left, right));
+        let current = forced.unwrap_or_else(|| {
+            combine(
+                effects
+                    .values()
+                    .map(|e| (e.strong, e.weak, e.is_active(now))),
+                scale.load(Ordering::Relaxed),
+            )
+        });
         if let Ok(mut guard) = motors.lock() {
             *guard = current;
         }
@@ -402,6 +444,19 @@ mod tests {
             (scale(1000), scale(40000))
         );
         assert_eq!(combine(std::iter::empty(), 100), (0, 0));
+    }
+
+    #[test]
+    fn step_rumble_scale_walks_the_grid() {
+        assert_eq!(step_rumble_scale(100, true), 100);
+        assert_eq!(step_rumble_scale(100, false), 80);
+        assert_eq!(step_rumble_scale(60, false), 40);
+        assert_eq!(step_rumble_scale(20, false), 0);
+        assert_eq!(step_rumble_scale(0, false), 0);
+        assert_eq!(step_rumble_scale(20, true), 40);
+        assert_eq!(step_rumble_scale(70, true), 80);
+        assert_eq!(step_rumble_scale(70, false), 60);
+        assert_eq!(step_rumble_scale(0, true), 20);
     }
 
     #[test]
