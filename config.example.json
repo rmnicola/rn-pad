@@ -11,7 +11,8 @@
   "controller": {
     "name_contains": "VADER4",
     "profile": "dinput",
-    "rumble_bridge": false
+    "rumble_bridge": false,
+    "rumble_scale": 100
   },
   "desktop": {
     "trigger_threshold": 64,

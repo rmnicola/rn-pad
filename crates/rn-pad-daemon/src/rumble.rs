@@ -53,8 +53,11 @@ fn scale(value: u16) -> u8 {
     ((value as u32 * 255 + 32767) / 65535) as u8
 }
 
-/// Combina os efeitos ativos: cada motor fica com o maior valor entre eles.
-fn combine<'a>(effects: impl Iterator<Item = (u16, u16, bool)>) -> (u8, u8) {
+/// Combina os efeitos ativos: cada motor fica com o maior valor entre eles,
+/// reduzido pela escala global (`scale_percent`, 0–100).
+fn combine<'a>(effects: impl Iterator<Item = (u16, u16, bool)>, scale_percent: u32) -> (u8, u8) {
+    let percent = scale_percent.min(100) as u32;
+    let apply = |value: u16| (scale(value) as u32 * percent / 100) as u8;
     let (mut left, mut right) = (0u16, 0u16);
     for (strong, weak, active) in effects {
         if active {
@@ -62,7 +65,7 @@ fn combine<'a>(effects: impl Iterator<Item = (u16, u16, bool)>) -> (u8, u8) {
             right = right.max(weak);
         }
     }
-    (scale(left), scale(right))
+    (apply(left), apply(right))
 }
 
 /// Report de saída da IF2: report 5, comando 0x0F (haptic), motores, resto 0.
@@ -126,7 +129,7 @@ impl BridgeHandle {
 /// Cria o pad virtual com FF e sobe as threads da ponte. O chamador deve dar
 /// grab no evdev físico logo depois; ao soltar o handle, o canal fecha, as
 /// threads encerram, os motores são zerados e o device virtual some.
-pub fn start(physical: &Device, hidraw_if2: &Path) -> Result<BridgeHandle> {
+pub fn start(physical: &Device, hidraw_if2: &Path, scale_percent: u32) -> Result<BridgeHandle> {
     let name = physical
         .name()
         .unwrap_or("Flydigi Flydigi VADER4")
@@ -220,7 +223,7 @@ pub fn start(physical: &Device, hidraw_if2: &Path) -> Result<BridgeHandle> {
     {
         let motors = Arc::clone(&motors);
         let done = Arc::clone(&done);
-        thread::spawn(move || ff_loop(vdev, rx, motors, done));
+        thread::spawn(move || ff_loop(vdev, rx, motors, done, scale_percent));
     }
     {
         let motors = Arc::clone(&motors);
@@ -235,6 +238,7 @@ fn ff_loop(
     rx: Receiver<Vec<InputEvent>>,
     motors: Arc<Mutex<(u8, u8)>>,
     done: Arc<AtomicBool>,
+    scale_percent: u32,
 ) {
     let mut effects: HashMap<i16, StoredEffect> = HashMap::new();
     loop {
@@ -328,6 +332,7 @@ fn ff_loop(
             effects
                 .values()
                 .map(|e| (e.strong, e.weak, e.is_active(now))),
+            scale_percent,
         );
         if let Ok(mut guard) = motors.lock() {
             *guard = current;
@@ -392,7 +397,18 @@ mod tests {
             (60000u16, 0u16, false),
             (0u16, 40000u16, true),
         ];
-        assert_eq!(combine(effects.into_iter()), (scale(1000), scale(40000)));
-        assert_eq!(combine(std::iter::empty()), (0, 0));
+        assert_eq!(
+            combine(effects.into_iter(), 100),
+            (scale(1000), scale(40000))
+        );
+        assert_eq!(combine(std::iter::empty(), 100), (0, 0));
+    }
+
+    #[test]
+    fn combine_applies_global_scale() {
+        let effects = [(65535u16, 32768u16, true)];
+        assert_eq!(combine(effects.into_iter(), 50), (127, 64));
+        assert_eq!(combine(effects.into_iter(), 0), (0, 0));
+        assert_eq!(combine(effects.into_iter(), 250), (255, 128));
     }
 }

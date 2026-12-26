@@ -18,7 +18,10 @@ depois (GPUI, separada do daemon).
     o virtual (os jogos passam a ler o virtual; os chords de desktop continuam
     processados antes, e o modo jogo segue repassando intacto). Efeitos FF
     (upload/play/stop) são traduzidos para o comando de vibração `0x0F` da Flydigi
-    na hidraw da interface 2, com refresh de 15 ms enquanto toca. Se a ponte
+    na hidraw da interface 2, com refresh de 15 ms enquanto toca.
+    `controller.rumble_scale` (0–100, padrão 100) reduz a força de todos os
+    motores de uma vez — útil para jogos que só têm liga/desliga para a vibração
+    (ex.: GTA V) e mandam magnitude alta até em eventos fracos. Se a ponte
     falhar ao subir, o daemon segue sem ela (físico direto, sem vibração). Com o
     Steam Input ativo, confirme que o driver Flydigi do Steam (via hidraw) não
     duplica a vibração; se duplicar, desligue a flag para os jogos Steam.

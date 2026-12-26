@@ -49,6 +49,11 @@ pub struct ControllerConfig {
     /// DInput (em XInput o driver `xpad` já expõe FF).
     #[serde(default)]
     pub rumble_bridge: bool,
+    /// Escala global dos motores da ponte (0–100, %). Alguns jogos mandam
+    /// magnitudes quase máximas até para eventos fracos (ex.: GTA V, que só
+    /// tem liga/desliga); 100 = força cheia do efeito.
+    #[serde(default = "default_rumble_scale")]
+    pub rumble_scale: u32,
 }
 
 impl ControllerConfig {
@@ -63,6 +68,7 @@ impl Default for ControllerConfig {
             name_contains: default_controller_name(),
             profile: default_controller_profile(),
             rumble_bridge: false,
+            rumble_scale: default_rumble_scale(),
         }
     }
 }
@@ -73,6 +79,10 @@ fn default_controller_name() -> String {
 
 fn default_controller_profile() -> String {
     "xinput".to_string()
+}
+
+fn default_rumble_scale() -> u32 {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

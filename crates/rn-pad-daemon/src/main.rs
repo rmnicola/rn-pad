@@ -170,15 +170,15 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             config.controller.name_contains
         ),
     }
-    println!(
-        "ponte rumble: {} (perfil {})",
-        if config.controller.rumble_bridge {
-            "ligada"
-        } else {
-            "desligada"
-        },
-        config.controller.profile
-    );
+    if config.controller.rumble_bridge {
+        println!(
+            "ponte rumble: ligada (perfil {}, escala {}%)",
+            config.controller.profile,
+            config.controller.rumble_scale.min(100)
+        );
+    } else {
+        println!("ponte rumble: desligada (perfil {})", config.controller.profile);
+    }
     match VirtualOutput::new(&actions.keyboard_keys) {
         Ok(_) => println!("uinput: ok"),
         Err(err) => println!("uinput: erro ({err})"),
@@ -832,7 +832,12 @@ fn is_virtual_input(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn controller_thread(tx: Sender<Msg>, name_contains: String, rumble_bridge: bool) {
+fn controller_thread(
+    tx: Sender<Msg>,
+    name_contains: String,
+    rumble_bridge: bool,
+    rumble_scale: u32,
+) {
     loop {
         match find_controller(&name_contains) {
             Ok(Some((_path, mut dev))) => {
@@ -845,11 +850,12 @@ fn controller_thread(tx: Sender<Msg>, name_contains: String, rumble_bridge: bool
                 let mut bridge: Option<rumble::BridgeHandle> = None;
                 if rumble_bridge {
                     match rumble::find_if2_hidraw() {
-                        Some(if2) => match rumble::start(&dev, &if2) {
+                        Some(if2) => match rumble::start(&dev, &if2, rumble_scale) {
                             Ok(handle) => match dev.grab() {
                                 Ok(()) => {
                                     log!(
-                                        "ponte rumble ativa: pad virtual com FF -> {}",
+                                        "ponte rumble ativa (escala {}%): pad virtual com FF -> {}",
+                                        rumble_scale,
                                         if2.display()
                                     );
                                     bridge = Some(handle);
@@ -2091,7 +2097,8 @@ fn run_daemon(config: Config) -> Result<()> {
         if config.controller.rumble_bridge && !config.controller.is_dinput() {
             log!("ponte rumble ignorada: só vale para o perfil dinput");
         }
-        thread::spawn(move || controller_thread(tx, name_contains, rumble_bridge));
+        let rumble_scale = config.controller.rumble_scale.min(100);
+        thread::spawn(move || controller_thread(tx, name_contains, rumble_bridge, rumble_scale));
     }
 
     if !config.passthrough.classes.is_empty() {
