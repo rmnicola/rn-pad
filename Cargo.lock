@@ -377,6 +377,7 @@ dependencies = [
  "chrono",
  "clap",
  "evdev",
+ "libc",
  "rn-pad-core",
  "serde_json",
 ]

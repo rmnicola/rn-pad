@@ -1,4 +1,5 @@
 mod filter;
+mod rumble;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -169,6 +170,15 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             config.controller.name_contains
         ),
     }
+    println!(
+        "ponte rumble: {} (perfil {})",
+        if config.controller.rumble_bridge {
+            "ligada"
+        } else {
+            "desligada"
+        },
+        config.controller.profile
+    );
     match VirtualOutput::new(&actions.keyboard_keys) {
         Ok(_) => println!("uinput: ok"),
         Err(err) => println!("uinput: erro ({err})"),
@@ -795,6 +805,12 @@ impl ModeState {
 
 fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
     for (path, dev) in evdev::enumerate() {
+        // Ignora devices virtuais (uinput): o pad virtual da ponte de rumble
+        // tem o mesmo nome do físico e a enumeração não é ordenada — pegá-lo
+        // como "físico" travaria a reconexão.
+        if is_virtual_input(&path) {
+            continue;
+        }
         if let Some(name) = dev.name() {
             if name.contains(name_contains) {
                 return Ok(Some((path, dev)));
@@ -804,15 +820,57 @@ fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
     Ok(None)
 }
 
-fn controller_thread(tx: Sender<Msg>, name_contains: String) {
+/// `/dev/input/eventN` de um device uinput aponta para
+/// `/sys/devices/virtual/input/inputM`; os físicos, para o caminho USB/PCI.
+fn is_virtual_input(path: &Path) -> bool {
+    let Some(node) = path.file_name() else {
+        return false;
+    };
+    let dev_link = Path::new("/sys/class/input").join(node).join("device");
+    std::fs::canonicalize(dev_link)
+        .map(|p| p.to_string_lossy().contains("/virtual/"))
+        .unwrap_or(false)
+}
+
+fn controller_thread(tx: Sender<Msg>, name_contains: String, rumble_bridge: bool) {
     loop {
         match find_controller(&name_contains) {
             Ok(Some((_path, mut dev))) => {
                 let name = dev.name().unwrap_or("controller").to_string();
                 let _ = tx.send(Msg::ControllerConnected(name));
+                // Ponte de rumble (só DInput): pad virtual com FF repassando
+                // o físico. Exige grab: sem ele os jogos veriam os dois pads.
+                // Se qualquer passo falhar, segue sem ponte (comportamento
+                // antigo: físico direto, sem vibração).
+                let mut bridge: Option<rumble::BridgeHandle> = None;
+                if rumble_bridge {
+                    match rumble::find_if2_hidraw() {
+                        Some(if2) => match rumble::start(&dev, &if2) {
+                            Ok(handle) => match dev.grab() {
+                                Ok(()) => {
+                                    log!(
+                                        "ponte rumble ativa: pad virtual com FF -> {}",
+                                        if2.display()
+                                    );
+                                    bridge = Some(handle);
+                                }
+                                Err(err) => log!(
+                                    "ponte rumble: grab do evdev falhou ({err}); seguindo sem ponte"
+                                ),
+                            },
+                            Err(err) => log!(
+                                "ponte rumble: pad virtual falhou ({err:#}); seguindo sem ponte"
+                            ),
+                        },
+                        None => log!(
+                            "ponte rumble: hidraw IF2 do Flydigi não encontrada; seguindo sem ponte"
+                        ),
+                    }
+                }
                 loop {
                     match dev.fetch_events() {
                         Ok(events) => {
+                            let mut batch: Vec<InputEvent> = Vec::new();
                             for ev in events {
                                 let raw = RawEvent {
                                     event_type: ev.event_type().0,
@@ -822,6 +880,18 @@ fn controller_thread(tx: Sender<Msg>, name_contains: String) {
                                 if tx.send(Msg::Event(raw)).is_err() {
                                     return;
                                 }
+                                if bridge.is_some() {
+                                    let t = ev.event_type().0;
+                                    if t == EventType::KEY.0
+                                        || t == EventType::ABSOLUTE.0
+                                        || t == EventType::RELATIVE.0
+                                    {
+                                        batch.push(InputEvent::new(t, ev.code(), ev.value()));
+                                    }
+                                }
+                            }
+                            if let Some(b) = &bridge {
+                                b.forward(batch);
                             }
                         }
                         Err(err) => {
@@ -830,6 +900,9 @@ fn controller_thread(tx: Sender<Msg>, name_contains: String) {
                         }
                     }
                 }
+                // Soltar o handle fecha o canal: as threads da ponte zeram
+                // os motores e encerram; o grab cai com o drop do device.
+                drop(bridge.take());
             }
             Ok(None) => {
                 thread::sleep(Duration::from_millis(500));
@@ -2014,7 +2087,11 @@ fn run_daemon(config: Config) -> Result<()> {
     {
         let tx = tx.clone();
         let name_contains = config.controller.name_contains.clone();
-        thread::spawn(move || controller_thread(tx, name_contains));
+        let rumble_bridge = config.controller.rumble_bridge && config.controller.is_dinput();
+        if config.controller.rumble_bridge && !config.controller.is_dinput() {
+            log!("ponte rumble ignorada: só vale para o perfil dinput");
+        }
+        thread::spawn(move || controller_thread(tx, name_contains, rumble_bridge));
     }
 
     if !config.passthrough.classes.is_empty() {

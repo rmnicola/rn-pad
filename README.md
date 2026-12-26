@@ -11,6 +11,17 @@ depois (GPUI, separada do daemon).
     capturar o dispositivo: o controle continua chegando nativamente ao
     Steam/jogos; teclado/mouse físicos nunca são capturados).
   - Cria teclado e mouse virtuais via `/dev/uinput` (funciona em Hyprland/Wayland).
+  - **Ponte de rumble em DInput** (`controller.rumble_bridge`, só vale no perfil
+    `dinput`): em DInput o kernel expõe o Vader sem force feedback, então o daemon
+    cria um gamepad virtual via uinput idêntico ao físico (nome, VID:PID, botões e
+    eixos) **com FF_RUMBLE**, captura o evdev físico com `grab` e repassa tudo para
+    o virtual (os jogos passam a ler o virtual; os chords de desktop continuam
+    processados antes, e o modo jogo segue repassando intacto). Efeitos FF
+    (upload/play/stop) são traduzidos para o comando de vibração `0x0F` da Flydigi
+    na hidraw da interface 2, com refresh de 15 ms enquanto toca. Se a ponte
+    falhar ao subir, o daemon segue sem ela (físico direto, sem vibração). Com o
+    Steam Input ativo, confirme que o driver Flydigi do Steam (via hidraw) não
+    duplica a vibração; se duplicar, desligue a flag para os jogos Steam.
   - Perfil desktop configurável em JSON (mouse no analógico direito, cliques,
     scroll, atalhos de teclado, ações `exec`).
   - **Sem detecção automática de jogo/app.** O modo jogo é manual, ligado e

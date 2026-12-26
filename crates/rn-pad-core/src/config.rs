@@ -42,6 +42,13 @@ pub struct ControllerConfig {
     /// `xinput` (Xbox 360 pad) or `dinput` (Flydigi VADER4).
     #[serde(default = "default_controller_profile")]
     pub profile: String,
+    /// Ponte de rumble para o perfil `dinput`: em DInput o kernel não expõe
+    /// force feedback (`ff: 0`), então o daemon cria um gamepad virtual via
+    /// uinput com FF_RUMBLE, captura o evdev físico e traduz os efeitos para
+    /// o comando de vibração da Flydigi pela hidraw IF2. Ignorado fora de
+    /// DInput (em XInput o driver `xpad` já expõe FF).
+    #[serde(default)]
+    pub rumble_bridge: bool,
 }
 
 impl ControllerConfig {
@@ -55,6 +62,7 @@ impl Default for ControllerConfig {
         Self {
             name_contains: default_controller_name(),
             profile: default_controller_profile(),
+            rumble_bridge: false,
         }
     }
 }
