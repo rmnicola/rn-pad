@@ -17,6 +17,12 @@ if [ -n "$(git status --porcelain)" ]; then
   echo "arvore suja; commite antes de lancar" >&2
   exit 1
 fi
+# gh tags the remote branch, so an unpushed commit would tag the wrong source.
+git fetch -q origin main
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+  echo "HEAD difere de origin/main; faca push antes de lancar" >&2
+  exit 1
+fi
 
 export PATH="$HOME/.local/share/cargo/bin:$PATH"
 cargo build --release

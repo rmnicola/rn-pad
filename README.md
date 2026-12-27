@@ -7,9 +7,10 @@ depois (GPUI, separada do daemon).
 ## Estado atual
 
 - `rn-pad run`: daemon do controle.
-  - Lê o controle direto do `/dev/input/event*` (sem Steam Input / XTest e sem
-    capturar o dispositivo: o controle continua chegando nativamente ao
-    Steam/jogos; teclado/mouse físicos nunca são capturados).
+  - Lê o controle direto do `/dev/input/event*` (sem Steam Input / XTest).
+    Com a ponte de rumble desligada, o dispositivo não é capturado e chega
+    nativamente ao Steam/jogos; com ela ligada, eles recebem o pad virtual.
+    Teclado/mouse físicos nunca são capturados.
   - Cria teclado e mouse virtuais via `/dev/uinput` (funciona em Hyprland/Wayland).
   - **Ponte de rumble em DInput** (`controller.rumble_bridge`, só vale no perfil
     `dinput`): em DInput o kernel expõe o Vader sem force feedback, então o daemon
@@ -75,8 +76,6 @@ depois (GPUI, separada do daemon).
   Quando ele decidir, `./scripts/release.sh [versao]` builda, tagueia e
   publica o binário (`rn-pad-linux-x86_64`) + sha256; o setup numa máquina
   nova só baixa esse asset para `~/.local/bin/rn-pad` (ver Dotfiles).
-- Ainda pendente:
-  - Encodar as regras da TV, serviço em background e RN-pad no Dotfiles/rn-setup.
 
 ## Build e uso
 
@@ -213,8 +212,8 @@ eventos.
 ## Filtro de entrada fantasma
 
 O dongle do Vader 4 pode mandar botões que ninguém apertou quando perde o sinal.
-O filtro (`crates/rn-pad-daemon/src/filter.rs`) só afeta os atalhos do rn-pad: o
-daemon não captura o controle, então os jogos recebem tudo.
+O filtro (`crates/rn-pad-daemon/src/filter.rs`) só afeta os atalhos do rn-pad: os
+jogos recebem tudo, direto do controle ou pelo pad virtual da ponte de rumble.
 
 - Descarta: mais de 3 botões segurados juntos, ou 3 botões diferentes em até
   20 ms (os atalhos configurados são exceção). Os atalhos voltam após 1 s com o
