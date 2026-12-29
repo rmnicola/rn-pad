@@ -2327,8 +2327,19 @@ fn run_daemon(config: Config) -> Result<()> {
             }
             Ok(Msg::Focus(class)) => runtime.on_focus(&class),
             Ok(Msg::ControllerConnected(name)) => {
+                // O perfil de eixos segue o dispositivo amarrado: o primário
+                // usa o perfil do config (Flydigi dinput: stick direito nos
+                // eixos 2/5, gatilhos em 9/10 + digitais); o fallback fala
+                // XInput (8BitDo: gatilhos analógicos nos eixos 2/5, sticks
+                // em 0/1 e 3/4) — com dinput ele leria os gatilhos como o
+                // stick do mouse e os sticks reais não fariam nada.
+                let is_primary = name.contains(&runtime.config.controller.name_contains);
+                runtime.dinput = runtime.config.controller.is_dinput() && is_primary;
                 filter.restart(Instant::now());
-                log!("controle conectado: {name}");
+                log!(
+                    "controle conectado: {name} (perfil {})",
+                    if runtime.dinput { "dinput" } else { "xinput" }
+                );
             }
             Ok(Msg::ControllerLost(reason)) => {
                 let now = Instant::now();
