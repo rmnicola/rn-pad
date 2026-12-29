@@ -39,6 +39,18 @@ impl PassthroughConfig {
 pub struct ControllerConfig {
     #[serde(default = "default_controller_name")]
     pub name_contains: String,
+    /// Segundo controle, usado só quando o primário não aparece (ex.:
+    /// 8BitDo de backup): com o primário presente ele nem é lido — continua
+    /// sendo um gamepad comum para os jogos (Player 2). Sem o primário,
+    /// assume o papel de principal (com os chords alternativos do config).
+    #[serde(default)]
+    pub fallback_name_contains: Option<String>,
+    /// Tradução de códigos de botão só para o controle fallback (pares
+    /// `[de, para]`): o 8BitDo em DInput reporta as faces pelo código do
+    /// layout dele; remapear faz as posições valerem como no Vander
+    /// (direita→B, esquerda→Y), preservando a memória muscular.
+    #[serde(default)]
+    pub fallback_code_remap: Vec<[u16; 2]>,
     /// `xinput` (Xbox 360 pad) or `dinput` (Flydigi VADER4).
     #[serde(default = "default_controller_profile")]
     pub profile: String,
@@ -66,6 +78,8 @@ impl Default for ControllerConfig {
     fn default() -> Self {
         Self {
             name_contains: default_controller_name(),
+            fallback_name_contains: None,
+            fallback_code_remap: Vec::new(),
             profile: default_controller_profile(),
             rumble_bridge: false,
             rumble_scale: default_rumble_scale(),
@@ -221,6 +235,11 @@ pub enum ButtonSpec {
 pub struct ChordsConfig {
     #[serde(default)]
     pub toggle_game: Vec<ButtonSpec>,
+    /// Chord alternativo do `toggle_game` para controles sem os botões do
+    /// chord principal (ex.: Select+R3 num 8BitDo usado solo, que não tem
+    /// os botões M do Flydigi). Vazio = desligado.
+    #[serde(default)]
+    pub toggle_game_alt: Vec<ButtonSpec>,
     #[serde(default)]
     pub exec: std::collections::BTreeMap<String, ExecChord>,
     #[serde(default)]

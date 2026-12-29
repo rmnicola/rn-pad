@@ -125,6 +125,9 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             .map(|c| format!("{c:?}"))
             .unwrap_or_else(|| "desabilitado/inválido".to_string())
     );
+    if let Some(codes) = &chords.toggle_game_alt {
+        println!("chord toggle_game_alt: {codes:?}");
+    }
     for ec in &chords.exec_chords {
         println!(
             "chord exec {}: {:?} -> {}",
@@ -161,16 +164,23 @@ fn check_config(config: &Config, path: &Path) -> Result<()> {
             println!("passthrough: chord exec `{name}` não existe ou está inválido");
         }
     }
-    match find_controller(&config.controller.name_contains)? {
-        Some((path, dev)) => println!(
-            "controle: {} ({})",
-            dev.name().unwrap_or("?"),
-            path.display()
-        ),
-        None => println!(
-            "controle: não encontrado ({})",
-            config.controller.name_contains
-        ),
+    {
+        let wanted: Vec<&str> = std::iter::once(config.controller.name_contains.as_str())
+            .chain(config.controller.fallback_name_contains.as_deref())
+            .collect();
+        match find_controller_any(&wanted)? {
+            Some((path, dev, is_primary)) => println!(
+                "controle: {} ({}){}",
+                dev.name().unwrap_or("?"),
+                path.display(),
+                if is_primary { "" } else { " [fallback]" }
+            ),
+            None => println!(
+                "controle: não encontrado (primario: {}; fallback: {})",
+                config.controller.name_contains,
+                config.controller.fallback_name_contains.as_deref().unwrap_or("-")
+            ),
+        }
     }
     if config.controller.rumble_bridge {
         println!(
@@ -432,6 +442,7 @@ struct CompiledTypeTextChord {
 #[derive(Debug, Default)]
 struct CompiledChords {
     toggle_game: Option<Vec<u16>>,
+    toggle_game_alt: Option<Vec<u16>>,
     exec_chords: Vec<CompiledExecChord>,
     type_text_chords: Vec<CompiledTypeTextChord>,
     hold_chords: Vec<CompiledHoldChord>,
@@ -574,6 +585,7 @@ fn compile_chords(config: &Config) -> CompiledChords {
         compile_chord(&config.chords.rumble_adjust, "rumble_adjust").unwrap_or_default();
     CompiledChords {
         toggle_game: compile_chord(&config.chords.toggle_game, "toggle_game"),
+        toggle_game_alt: compile_chord(&config.chords.toggle_game_alt, "toggle_game_alt"),
         exec_chords,
         type_text_chords,
         hold_chords,
@@ -831,28 +843,58 @@ fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
     Ok(None)
 }
 
+/// Como `find_controller`, mas tenta cada substring em ordem (primário,
+/// depois fallback) e devolve se o achado é o primário. A coleta abre os
+/// devices uma vez; o primeiro nome que casar vence.
+fn find_controller_any(names: &[&str]) -> Result<Option<(PathBuf, Device, bool)>> {
+    let mut found: Vec<(PathBuf, Device)> = Vec::new();
+    for (path, dev) in evdev::enumerate() {
+        if is_virtual_input(&path) {
+            continue;
+        }
+        found.push((path, dev));
+    }
+    for (idx, want) in names.iter().enumerate() {
+        if let Some(pos) = found
+            .iter()
+            .position(|(_, dev)| dev.name().map(|n| n.contains(want)).unwrap_or(false))
+        {
+            let (path, dev) = found.remove(pos);
+            return Ok(Some((path, dev, idx == 0)));
+        }
+    }
+    Ok(None)
+}
+
 /// `/dev/input/eventN` de um device uinput aponta para
 /// `/sys/devices/virtual/input/inputM`; os físicos, para o caminho USB/PCI.
+/// HID por Bluetooth (uhid) também mora sob `/virtual/`, mas em
+/// `/virtual/misc/uhid/…` — é hardware real, não pode ser filtrado.
 fn is_virtual_input(path: &Path) -> bool {
     let Some(node) = path.file_name() else {
         return false;
     };
     let dev_link = Path::new("/sys/class/input").join(node).join("device");
     std::fs::canonicalize(dev_link)
-        .map(|p| p.to_string_lossy().contains("/virtual/"))
+        .map(|p| p.to_string_lossy().contains("/virtual/input/"))
         .unwrap_or(false)
 }
 
 fn controller_thread(
     tx: Sender<Msg>,
     name_contains: String,
+    fallback_name_contains: Option<String>,
+    code_remap: std::collections::HashMap<u16, u16>,
     rumble_bridge: bool,
     rumble_scale: Arc<AtomicU32>,
     rumble_force: rumble::ForcePulse,
 ) {
     loop {
-        match find_controller(&name_contains) {
-            Ok(Some((_path, mut dev))) => {
+        let wanted: Vec<&str> = std::iter::once(name_contains.as_str())
+            .chain(fallback_name_contains.as_deref())
+            .collect();
+        match find_controller_any(&wanted) {
+            Ok(Some((_path, mut dev, is_primary))) => {
                 let name = dev.name().unwrap_or("controller").to_string();
                 let _ = tx.send(Msg::ControllerConnected(name));
                 // Ponte de rumble (só DInput): pad virtual com FF repassando
@@ -860,7 +902,7 @@ fn controller_thread(
                 // Se qualquer passo falhar, segue sem ponte (comportamento
                 // antigo: físico direto, sem vibração).
                 let mut bridge: Option<rumble::BridgeHandle> = None;
-                if rumble_bridge {
+                if rumble_bridge && is_primary {
                     match rumble::find_if2_hidraw() {
                         Some(if2) => match rumble::start(
                             &dev,
@@ -890,14 +932,27 @@ fn controller_thread(
                         ),
                     }
                 }
+                let _ = dev.set_nonblocking(true);
+                let mut last_priority_check = Instant::now();
                 loop {
+                    if !is_primary && last_priority_check.elapsed() >= Duration::from_secs(1) {
+                        last_priority_check = Instant::now();
+                        if let Ok(Some(_)) = find_controller(&name_contains) {
+                            log!("controle primario apareceu; trocando de dispositivo");
+                            break;
+                        }
+                    }
                     match dev.fetch_events() {
                         Ok(events) => {
                             let mut batch: Vec<InputEvent> = Vec::new();
                             for ev in events {
                                 let raw = RawEvent {
                                     event_type: ev.event_type().0,
-                                    code: ev.code(),
+                                    code: if is_primary {
+                                        ev.code()
+                                    } else {
+                                        code_remap.get(&ev.code()).copied().unwrap_or_else(|| ev.code())
+                                    },
                                     value: ev.value(),
                                 };
                                 if tx.send(Msg::Event(raw)).is_err() {
@@ -916,6 +971,9 @@ fn controller_thread(
                             if let Some(b) = &bridge {
                                 b.forward(batch);
                             }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
                         }
                         Err(err) => {
                             let _ = tx.send(Msg::ControllerLost(err.to_string()));
@@ -1177,6 +1235,9 @@ impl Runtime {
     ) -> Self {
         let mut chord_codes = HashSet::new();
         if let Some(codes) = &chords.toggle_game {
+            chord_codes.extend(codes.iter().copied());
+        }
+        if let Some(codes) = &chords.toggle_game_alt {
             chord_codes.extend(codes.iter().copied());
         }
         for ec in &chords.exec_chords {
@@ -1503,8 +1564,20 @@ impl Runtime {
 
     fn check_chords(&mut self) -> bool {
         let mut fired = false;
-        if let Some(chord) = self.chords.toggle_game.clone() {
-            let all = !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c));
+        {
+            let main_all = self
+                .chords
+                .toggle_game
+                .as_ref()
+                .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
+                .unwrap_or(false);
+            let alt_all = self
+                .chords
+                .toggle_game_alt
+                .as_ref()
+                .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
+                .unwrap_or(false);
+            let all = main_all || alt_all;
             if all && !self.toggle_game_was {
                 self.on_toggle_game_chord();
                 fired = true;
@@ -2194,6 +2267,13 @@ fn run_daemon(config: Config) -> Result<()> {
     {
         let tx = tx.clone();
         let name_contains = config.controller.name_contains.clone();
+        let fallback_name_contains = config.controller.fallback_name_contains.clone();
+        let code_remap: std::collections::HashMap<u16, u16> = config
+            .controller
+            .fallback_code_remap
+            .iter()
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
         let rumble_bridge = config.controller.rumble_bridge && config.controller.is_dinput();
         if config.controller.rumble_bridge && !config.controller.is_dinput() {
             log!("ponte rumble ignorada: só vale para o perfil dinput");
@@ -2204,6 +2284,8 @@ fn run_daemon(config: Config) -> Result<()> {
             controller_thread(
                 tx,
                 name_contains,
+                fallback_name_contains,
+                code_remap,
                 rumble_bridge,
                 thread_rumble_scale,
                 thread_rumble_force,
@@ -2221,6 +2303,9 @@ fn run_daemon(config: Config) -> Result<()> {
         "daemon iniciado; procurando controle contendo `{}`",
         config.controller.name_contains,
     );
+    if let Some(fallback) = &config.controller.fallback_name_contains {
+        log!("controle fallback (sozinho vira principal): `{fallback}`");
+    }
 
     const TICK_INTERVAL: Duration = Duration::from_millis(4);
     let mut next_tick = Instant::now() + TICK_INTERVAL;
