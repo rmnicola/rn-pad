@@ -1564,31 +1564,88 @@ impl Runtime {
 
     fn check_chords(&mut self) -> bool {
         let mut fired = false;
+        // Precedência por especificidade: junta os chords que completaram
+        // neste tick; um chord estritamente contido em outro completo é
+        // suprimido (ex.: LB+RB+R3 do Bitwarden vence o RB+R3 do game
+        // mode alternativo). Os flags `was` são atualizados mesmo nos
+        // suprimidos, então o subconjunto não dispara atrasado quando o
+        // botão extra é solto.
+        let main_all = self
+            .chords
+            .toggle_game
+            .as_ref()
+            .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
+            .unwrap_or(false);
+        let alt_all = self
+            .chords
+            .toggle_game_alt
+            .as_ref()
+            .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
+            .unwrap_or(false);
+        let mut complete_sets: Vec<Vec<u16>> = Vec::new();
+        if main_all && !self.toggle_game_was {
+            if let Some(c) = &self.chords.toggle_game {
+                complete_sets.push(c.clone());
+            }
+        }
+        if alt_all && !self.toggle_game_was {
+            if let Some(c) = &self.chords.toggle_game_alt {
+                complete_sets.push(c.clone());
+            }
+        }
+        for (i, ec) in self.chords.exec_chords.iter().enumerate() {
+            let all =
+                !ec.codes.is_empty() && ec.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.exec_chord_was[i] {
+                complete_sets.push(ec.codes.clone());
+            }
+        }
+        for (i, hc) in self.chords.hold_chords.iter().enumerate() {
+            let all = hc.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.hold_was[i] {
+                complete_sets.push(hc.codes.clone());
+            }
+        }
+        for (i, tc) in self.chords.type_text_chords.iter().enumerate() {
+            let all =
+                !tc.codes.is_empty() && tc.codes.iter().all(|c| self.active_inputs.contains(c));
+            if all && !self.type_text_was[i] {
+                complete_sets.push(tc.codes.clone());
+            }
+        }
+        let suppressed = |set: &[u16]| {
+            complete_sets
+                .iter()
+                .any(|other| other.len() > set.len() && set.iter().all(|c| other.contains(c)))
+        };
         {
-            let main_all = self
-                .chords
-                .toggle_game
-                .as_ref()
-                .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
-                .unwrap_or(false);
-            let alt_all = self
-                .chords
-                .toggle_game_alt
-                .as_ref()
-                .map(|chord| !chord.is_empty() && chord.iter().all(|c| self.active_inputs.contains(c)))
-                .unwrap_or(false);
-            let all = main_all || alt_all;
-            if all && !self.toggle_game_was {
+            let fire_main = main_all
+                && !self.toggle_game_was
+                && self
+                    .chords
+                    .toggle_game
+                    .as_ref()
+                    .map(|c| !suppressed(c))
+                    .unwrap_or(false);
+            let fire_alt = alt_all
+                && !self.toggle_game_was
+                && self
+                    .chords
+                    .toggle_game_alt
+                    .as_ref()
+                    .map(|c| !suppressed(c))
+                    .unwrap_or(false);
+            if fire_main || fire_alt {
                 self.on_toggle_game_chord();
                 fired = true;
             }
-            self.toggle_game_was = all;
+            self.toggle_game_was = main_all || alt_all;
         }
         let mut to_fire: Vec<(String, Vec<String>)> = Vec::new();
         for (i, ec) in self.chords.exec_chords.iter().enumerate() {
             let all =
                 !ec.codes.is_empty() && ec.codes.iter().all(|c| self.active_inputs.contains(c));
-            if all && !self.exec_chord_was[i] {
+            if all && !self.exec_chord_was[i] && !suppressed(&ec.codes) {
                 fired = true;
                 to_fire.push((ec.name.clone(), ec.command.clone()));
             }
@@ -1604,7 +1661,7 @@ impl Runtime {
         for i in 0..self.chords.hold_chords.len() {
             let hc = &self.chords.hold_chords[i];
             let all = hc.codes.iter().all(|c| self.active_inputs.contains(c));
-            if all && !self.hold_was[i] {
+            if all && !self.hold_was[i] && !suppressed(&hc.codes) {
                 fired = true;
                 if self.desktop_enabled() {
                     log!("chord hold `{}`", hc.name);
@@ -1620,7 +1677,7 @@ impl Runtime {
         for (i, tc) in self.chords.type_text_chords.iter().enumerate() {
             let all =
                 !tc.codes.is_empty() && tc.codes.iter().all(|c| self.active_inputs.contains(c));
-            if all && !self.type_text_was[i] {
+            if all && !self.type_text_was[i] && !suppressed(&tc.codes) {
                 fired = true;
                 to_type.push((tc.name.clone(), tc.source.clone()));
             }
