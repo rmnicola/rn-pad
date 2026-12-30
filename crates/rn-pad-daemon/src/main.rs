@@ -1479,6 +1479,11 @@ impl Runtime {
         if matches!(action, CompiledAction::None) {
             return;
         }
+        // Diagnóstico de repetição: com RN_PAD_DEBUG_KEYS=1, conta cada
+        // execução de ação (flush do grace, tap no release ou press direto).
+        if std::env::var_os("RN_PAD_DEBUG_KEYS").is_some() {
+            log!("debug keys: execute code={code} action={action:?}");
+        }
         match action {
             CompiledAction::Keyboard => self.enter_keyboard_mode(),
             CompiledAction::WorkspacePrev => self.cycle_workspace(-1),
@@ -1554,6 +1559,12 @@ impl Runtime {
             if self.desktop_enabled() {
                 if let Some(action) = self.actions.input_actions.get(&code).cloned() {
                     self.execute_input_action(code, action);
+                    // Tap = down and up immediately. Without the release the
+                    // key stays held and the OS auto-repeats it forever (X
+                    // closing every tab, D-pad rewind running to the start).
+                    if let Some(active) = self.active_actions.remove(&code) {
+                        self.emit_release(&active.action);
+                    }
                 }
             }
         } else if let Some(active) = self.active_actions.remove(&code) {
@@ -2486,6 +2497,36 @@ mod tests {
         assert_eq!(chords.hold_chords[0].keys, vec![KeyCode::KEY_RIGHTALT]);
         let declared = compile_actions(&config).unwrap().keyboard_keys;
         assert!(declared.contains(&KeyCode::KEY_RIGHTALT));
+    }
+
+    /// Presses a real (harmless) key through uinput: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn quick_tap_on_chord_member_releases_the_key() {
+        let config: Config = serde_json::from_str(
+            r#"{"desktop":{"buttons":{"dpad_left":{"type":"key","keys":["left"]}}},
+                "chords":{"exec":{"theme":{"buttons":["m1","dpad_left"],"command":["true"]}}}}"#,
+        )
+        .unwrap();
+        let actions = compile_actions(&config).unwrap();
+        let output = VirtualOutput::new(&actions.keyboard_keys).unwrap();
+        let mut rt = Runtime::new(
+            &config,
+            output,
+            actions,
+            compile_chords(&config),
+            Arc::new(AtomicU32::new(100)),
+            Arc::new(Mutex::new(None)),
+        );
+        let code = BTN_DPAD_LEFT;
+        rt.set_input_state(code, true);
+        assert!(rt.pending_chord_actions.contains_key(&code), "held in grace");
+        rt.set_input_state(code, false);
+        assert!(rt.pending_chord_actions.is_empty());
+        assert!(
+            !rt.active_actions.contains_key(&code),
+            "a quick tap must press and release, not leave the key held"
+        );
     }
 
     /// Presses a real (harmless) key through uinput: cargo test -- --ignored
