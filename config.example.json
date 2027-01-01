@@ -122,8 +122,9 @@
       "home": {
         "type": "exec",
         "command": [
-          "rn-pad-steam",
-          "steam://open/bigpicture"
+          "uwsm-app",
+          "--",
+          "/usr/bin/steam"
         ]
       },
       "l3": {

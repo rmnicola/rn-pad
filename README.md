@@ -146,18 +146,7 @@ Mapeamento desktop atual:
 - `LT` = clique direito; `RT` = clique esquerdo; `R3` = clique do meio do
   mouse; `L3` = abre/fecha o teclado virtual (apertar L3 de novo fecha);
   analógico direito = mouse.
-- `Home` = abre Steam em Big Picture Mode via `rn-pad-steam` (`scripts/rn-pad-steam`,
-  symlink em `~/.local/bin/rn-pad-steam`): consulta o monitor ativo no Hyprland e
-  passa a resolução/refresh nativos ao gamescope (`-W/-H/-r`), então no monitor
-  usa 2560x1440@240 e na TV 3840x2160@120 (HDR dentro do gamescope só na TV,
-  `--hdr-enabled` — caminho 10-bit do gamescope — e VRR via `--adaptive-sync`
-  nos dois casos; no monitor o gamescope roda SDR sobre o desktop; o desktop
-  é SDR 10-bit nos dois monitores
-  — ver `monitors.lua`, `bitdepth = 10`, `cm = "srgb"` — e sem VRR); exporta
-  `PULSE_SINK` com o default sink atual
-  do Omarchy (saída analógica) e sobe `rn-pad-steam-audio`
-  (`scripts/rn-pad-steam-audio`), que muta os streams do `steamwebhelper`
-  enquanto a janela do Steam não está na workspace ativa e desmuta ao voltar.
+- `Home` = abre o Steam normal (`uwsm-app -- /usr/bin/steam`).
   `Start` = app launcher do Omarchy (`Super+Alt+Space`).
 - d-pad esquerda/direita = setas do teclado (um keydown ao apertar, keyup ao
   soltar, sem repeat — o repeat continua no analógico esquerdo); `M1` + d-pad
