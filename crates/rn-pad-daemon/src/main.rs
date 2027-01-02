@@ -722,7 +722,7 @@ struct RawEvent {
 
 enum Msg {
     Event(RawEvent),
-    ControllerConnected(String),
+    ControllerConnected(String, String),
     ControllerLost(String),
     /// Class of the focused window (empty when none / unknown).
     Focus(String),
@@ -826,7 +826,42 @@ impl ModeState {
     }
 }
 
-fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
+/// Pendrives/controles expõem várias interfaces evdev com o mesmo nome
+/// (ex.: VADER4: gamepad com eixos ABS + mouse/teclado sem ABS). A enumeração
+/// do evdev é a ordem crua do readdir, então escolher a primeira pode pegar a
+/// interface errada (controle "conectado" mas sem botões). A interface de
+/// controle é a que tem eixos absolutos.
+fn looks_like_gamepad(dev: &Device) -> bool {
+    dev.supported_absolute_axes()
+        .map(|axes| axes.iter().next().is_some())
+        .unwrap_or(false)
+}
+
+/// Remove e devolve a melhor interface cujo nome contém `want`, preferindo a
+/// que parece gamepad (eixos ABS) quando há mais de uma com o mesmo nome.
+fn take_controller(found: &mut Vec<(PathBuf, Device)>, want: &str) -> Option<(PathBuf, Device)> {
+    let mut best: Option<usize> = None;
+    for (i, (_, dev)) in found.iter().enumerate() {
+        let matched = dev.name().map(|n| n.contains(want)).unwrap_or(false);
+        if !matched {
+            continue;
+        }
+        let gamepad = looks_like_gamepad(dev);
+        match best {
+            None => best = Some(i),
+            Some(b) => {
+                let best_gamepad = looks_like_gamepad(&found[b].1);
+                if gamepad && !best_gamepad {
+                    best = Some(i);
+                }
+            }
+        }
+    }
+    best.map(|i| found.swap_remove(i))
+}
+
+fn collect_physical_devices() -> Vec<(PathBuf, Device)> {
+    let mut found: Vec<(PathBuf, Device)> = Vec::new();
     for (path, dev) in evdev::enumerate() {
         // Ignora devices virtuais (uinput): o pad virtual da ponte de rumble
         // tem o mesmo nome do físico e a enumeração não é ordenada — pegá-lo
@@ -834,32 +869,24 @@ fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
         if is_virtual_input(&path) {
             continue;
         }
-        if let Some(name) = dev.name() {
-            if name.contains(name_contains) {
-                return Ok(Some((path, dev)));
-            }
-        }
+        found.push((path, dev));
     }
-    Ok(None)
+    found
+}
+
+fn find_controller(name_contains: &str) -> Result<Option<(PathBuf, Device)>> {
+    let mut found = collect_physical_devices();
+    Ok(take_controller(&mut found, name_contains))
 }
 
 /// Como `find_controller`, mas tenta cada substring em ordem (primário,
 /// depois fallback) e devolve se o achado é o primário. A coleta abre os
-/// devices uma vez; o primeiro nome que casar vence.
+/// devices uma vez; o primeiro nome que casar vence (dentro do nome, a
+/// interface de gamepad vence a de mouse/teclado).
 fn find_controller_any(names: &[&str]) -> Result<Option<(PathBuf, Device, bool)>> {
-    let mut found: Vec<(PathBuf, Device)> = Vec::new();
-    for (path, dev) in evdev::enumerate() {
-        if is_virtual_input(&path) {
-            continue;
-        }
-        found.push((path, dev));
-    }
+    let mut found = collect_physical_devices();
     for (idx, want) in names.iter().enumerate() {
-        if let Some(pos) = found
-            .iter()
-            .position(|(_, dev)| dev.name().map(|n| n.contains(want)).unwrap_or(false))
-        {
-            let (path, dev) = found.remove(pos);
+        if let Some((path, dev)) = take_controller(&mut found, want) {
             return Ok(Some((path, dev, idx == 0)));
         }
     }
@@ -894,9 +921,9 @@ fn controller_thread(
             .chain(fallback_name_contains.as_deref())
             .collect();
         match find_controller_any(&wanted) {
-            Ok(Some((_path, mut dev, is_primary))) => {
+            Ok(Some((path, mut dev, is_primary))) => {
                 let name = dev.name().unwrap_or("controller").to_string();
-                let _ = tx.send(Msg::ControllerConnected(name));
+                let _ = tx.send(Msg::ControllerConnected(name, path.display().to_string()));
                 // Ponte de rumble (só DInput): pad virtual com FF repassando
                 // o físico. Exige grab: sem ele os jogos veriam os dois pads.
                 // Se qualquer passo falhar, segue sem ponte (comportamento
@@ -2394,7 +2421,7 @@ fn run_daemon(config: Config) -> Result<()> {
                 }
             }
             Ok(Msg::Focus(class)) => runtime.on_focus(&class),
-            Ok(Msg::ControllerConnected(name)) => {
+            Ok(Msg::ControllerConnected(name, path)) => {
                 // O perfil de eixos segue o dispositivo amarrado: o primário
                 // usa o perfil do config (Flydigi dinput: stick direito nos
                 // eixos 2/5, gatilhos em 9/10 + digitais); o fallback fala
@@ -2405,7 +2432,7 @@ fn run_daemon(config: Config) -> Result<()> {
                 runtime.dinput = runtime.config.controller.is_dinput() && is_primary;
                 filter.restart(Instant::now());
                 log!(
-                    "controle conectado: {name} (perfil {})",
+                    "controle conectado: {name} [{path}] (perfil {})",
                     if runtime.dinput { "dinput" } else { "xinput" }
                 );
             }
